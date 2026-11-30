@@ -1,0 +1,22 @@
+[package]
+name = "gw-vmm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+kvm-bindings = "0.14.2"
+kvm-ioctls = "0.25.1"
+libc = "0.2.191"
+linux-loader = { version = "0.14.0", features = ["bzimage", "elf"] }
+log = "0.4.35"
+thiserror = "2.0.21"
+virtio-bindings = "0.2.7"
+virtio-queue = "0.18.0"
+vm-memory = { version = "0.18.0", features = ["backend-mmap"] }
+vm-superio = "0.8.2"
+vmm-sys-util = "0.15.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"

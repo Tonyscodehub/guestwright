@@ -1,0 +1,15 @@
+[package]
+name = "guestwright"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+env_logger = "0.11.12"
+gw-vmm = { version = "0.1.0", path = "../gw-vmm" }
+kvm-ioctls = "0.25.1"
+libc = "0.2.191"
+log = "0.4.35"
