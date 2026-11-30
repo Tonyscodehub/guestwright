@@ -58,8 +58,14 @@ fn error_response(rc: u32) -> Vec<u8> {
     r
 }
 
+/// Commands run on their own thread, as on a real TPM: START reads 1 while
+/// one is in progress and the guest polls it. Running them on the vCPU
+/// would stall that CPU for as long as swtpm takes (seconds for key
+/// generation), and the rest of the guest with it.
 pub struct TpmCrb {
-    backend: Box<dyn TpmBackend>,
+    to_worker: std::sync::mpsc::Sender<Vec<u8>>,
+    from_worker: std::sync::mpsc::Receiver<Vec<u8>>,
+    busy: bool,
     granted: bool,
     idle: bool,
     int_enable: u32,
@@ -67,8 +73,47 @@ pub struct TpmCrb {
 }
 
 impl TpmCrb {
-    pub fn new(backend: Box<dyn TpmBackend>) -> Self {
-        Self { backend, granted: false, idle: true, int_enable: 0, buf: vec![0; BUF_SIZE] }
+    pub fn new(mut backend: Box<dyn TpmBackend>) -> Self {
+        let (to_worker, commands) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (responses, from_worker) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("tpm".into())
+            .spawn(move || {
+                for cmd in commands {
+                    let started = Instant::now();
+                    let r = backend.execute(&cmd);
+                    let took = started.elapsed();
+                    if took > Duration::from_millis(500) {
+                        let code = u32::from_be_bytes(cmd[6..10].try_into().unwrap_or_default());
+                        log::info!("TPM: command {code:#x} took {:.1} s", took.as_secs_f32());
+                    }
+                    if responses.send(r).is_err() {
+                        return;
+                    }
+                }
+            })
+            .expect("spawning the TPM thread");
+        Self {
+            to_worker,
+            from_worker,
+            busy: false,
+            granted: false,
+            idle: true,
+            int_enable: 0,
+            buf: vec![0; BUF_SIZE],
+        }
+    }
+
+    /// Collect a finished command's response, if there is one.
+    fn poll(&mut self) {
+        if !self.busy {
+            return;
+        }
+        if let Ok(response) = self.from_worker.try_recv() {
+            let n = response.len().min(BUF_SIZE);
+            self.buf[..n].copy_from_slice(&response[..n]);
+            self.busy = false;
+        }
     }
 
     fn reg(&self, off: u64) -> u32 {
@@ -83,7 +128,8 @@ impl TpmCrb {
             INT_ENABLE => self.int_enable,
             CMD_SIZE | RSP_SIZE => BUF_SIZE as u32,
             CMD_LADDR | RSP_ADDR => data,
-            CMD_HADDR | RSP_ADDR_HI | CTRL_EXT | CTRL_REQ | CTRL_CANCEL | CTRL_START | INT_STS => 0,
+            CTRL_START => self.busy as u32,
+            CMD_HADDR | RSP_ADDR_HI | CTRL_EXT | CTRL_REQ | CTRL_CANCEL | INT_STS => 0,
             _ => 0,
         }
     }
@@ -106,28 +152,30 @@ impl TpmCrb {
                     self.idle = true; // goIdle
                 }
             }
-            CTRL_START if v & 1 != 0 => self.start(),
+            CTRL_START if v & 1 != 0 && !self.busy => self.start(),
             INT_ENABLE => self.int_enable = v,
             _ => {}
         }
     }
 
     fn start(&mut self) {
-        let len = u32::from_be_bytes(self.buf[2..6].try_into().unwrap()) as usize;
-        let response = if (10..=BUF_SIZE).contains(&len) {
-            self.backend.execute(&self.buf[..len])
-        } else {
-            log::warn!("TPM: malformed command of {len} bytes");
-            error_response(TPM_RC_FAILURE)
-        };
-        let n = response.len().min(BUF_SIZE);
-        self.buf[..n].copy_from_slice(&response[..n]);
         self.idle = false;
+        let len = u32::from_be_bytes(self.buf[2..6].try_into().unwrap()) as usize;
+        if !(10..=BUF_SIZE).contains(&len) {
+            log::warn!("TPM: malformed command of {len} bytes");
+            let r = error_response(TPM_RC_FAILURE);
+            self.buf[..r.len()].copy_from_slice(&r);
+            return;
+        }
+        if self.to_worker.send(self.buf[..len].to_vec()).is_ok() {
+            self.busy = true;
+        }
     }
 }
 
 impl BusDevice for TpmCrb {
     fn read(&mut self, offset: u64, data: &mut [u8]) {
+        self.poll();
         if offset >= PAGE {
             // Localities 1–4 aren't implemented.
             data.fill(0xff);
@@ -152,7 +200,11 @@ impl BusDevice for TpmCrb {
         if offset >= PAGE {
             return;
         }
+        self.poll();
         if offset >= DATA {
+            if self.busy {
+                return; // the buffer belongs to the TPM until START clears
+            }
             let o = (offset - DATA) as usize;
             let n = data.len().min(BUF_SIZE.saturating_sub(o));
             self.buf[o..o + n].copy_from_slice(&data[..n]);
@@ -368,6 +420,14 @@ mod tests {
         }
     }
 
+    fn wait(t: &mut TpmCrb) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rd(t, CTRL_START) != 0 {
+            assert!(Instant::now() < deadline, "TPM command never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn rd(t: &mut TpmCrb, off: u64) -> u32 {
         let mut b = [0u8; 4];
         t.read(off, &mut b);
@@ -400,7 +460,7 @@ mod tests {
         let cmd = [0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x7b, 0, 8];
         t.write(DATA, &cmd);
         t.write(CTRL_START, &1u32.to_le_bytes());
-        assert_eq!(rd(&mut t, CTRL_START), 0);
+        wait(&mut t);
         let mut resp = [0u8; 12];
         t.read(DATA, &mut resp);
         assert_eq!(&resp[10..], &[0xaa, 0xbb]);

@@ -228,7 +228,10 @@ struct Diag {
     commands: u64,
     errors: u64,
     irqs: u64,
-    last: (u64, u64, u64),
+    /// Register accesses, to show whether a driver is talking to us at all.
+    regs: u64,
+    resets: u64,
+    last: (u64, u64, u64, u64),
 }
 
 impl Diag {
@@ -284,7 +287,9 @@ impl Ahci {
     }
 
     fn reset(&mut self) {
-        self.diag.event(|| "controller reset".into());
+        self.diag.resets += 1;
+        let n = self.diag.resets;
+        self.diag.event(|| format!("controller reset #{n}"));
         self.ghc = GHC_AE;
         self.is = 0;
         for i in 0..self.ports.len() {
@@ -341,6 +346,7 @@ impl Ahci {
     }
 
     fn read_reg(&mut self, off: u64) -> u32 {
+        self.diag.regs += 1;
         self.report();
         if off < 0x100 {
             let n = self.ports.len() as u32;
@@ -431,12 +437,6 @@ impl Ahci {
             }
             P_CMD => {
                 let old = p.cmd;
-                if (old ^ v) & (CMD_ST | CMD_FRE) != 0 {
-                    let v2 = v;
-                    self.diag.event(|| {
-                        format!("port {i}: {}{}", if v2 & CMD_ST != 0 { "started" } else { "stopped" }, if v2 & CMD_FRE != 0 { ", FIS receive on" } else { "" })
-                    });
-                }
                 let p = &mut self.ports[i];
                 p.cmd = (old & !CMD_WRITABLE) | (v & CMD_WRITABLE);
                 if v & CMD_CLO != 0 {
@@ -912,7 +912,7 @@ impl Ahci {
             return;
         }
         let totals = self.drives.iter().fold((0, 0), |a, d| (a.0 + d.read_bytes, a.1 + d.written_bytes));
-        let counts = (self.diag.commands, self.diag.errors, self.diag.irqs);
+        let counts = (self.diag.commands, self.diag.errors, self.diag.irqs, self.diag.regs);
         if totals == self.reported && counts == self.diag.last {
             return;
         }
@@ -920,8 +920,8 @@ impl Ahci {
         self.reported = totals;
         self.diag.last = counts;
         log::info!(
-            "health: SATA – {} commands, {} failed, {} interrupts; GHC {:#x} IS {:#x}",
-            counts.0, counts.1, counts.2, self.ghc, self.is
+            "health: SATA – {} commands, {} failed, {} interrupts, {} register reads; GHC {:#x} IS {:#x}",
+            counts.0, counts.1, counts.2, counts.3, self.ghc, self.is
         );
         for (i, (d, p)) in self.drives.iter().zip(&self.ports).enumerate() {
             log::info!(
