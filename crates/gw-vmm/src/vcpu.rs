@@ -8,6 +8,49 @@ use crate::devices::bus::Bus;
 use crate::x86::{cpuid, regs};
 use crate::{Error, Result, VmControl};
 
+/// Exit counts between health reports, by (kind, address).
+#[derive(Default)]
+struct ExitStats {
+    counts: std::collections::HashMap<(&'static str, u64), u64>,
+    total: u64,
+}
+
+impl ExitStats {
+    fn note(&mut self, kind: &'static str, addr: u64) {
+        // Group MMIO by 4 KiB page so one device shows as one line.
+        let addr = if kind.starts_with("mmio") { addr & !0xfff } else { addr };
+        *self.counts.entry((kind, addr)).or_default() += 1;
+        self.total += 1;
+    }
+
+    fn summary(&mut self) -> String {
+        let mut v: Vec<_> = self.counts.drain().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        let top: Vec<String> = v.iter().take(4).map(|((k, a), n)| format!("{k} {a:#x} ×{n}")).collect();
+        let s = format!("{} exits{}{}", self.total, if top.is_empty() { "" } else { ": " }, top.join(", "));
+        self.total = 0;
+        s
+    }
+}
+
+/// Signal used to kick vCPUs out of KVM_RUN for a health report.
+pub fn kick_signal() -> libc::c_int {
+    libc::SIGRTMIN()
+}
+
+/// Install a do-nothing handler so the kick interrupts KVM_RUN (EINTR)
+/// instead of killing the process. Call once before starting vCPUs.
+pub fn install_kick_handler() {
+    extern "C" fn noop(_: libc::c_int) {}
+    // SAFETY: installing a handler that does nothing.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = noop as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(kick_signal(), &sa, std::ptr::null_mut());
+    }
+}
+
 pub struct Vcpu {
     pub id: u8,
     fd: VcpuFd,
@@ -51,27 +94,62 @@ impl Vcpu {
         self.fd.set_cpuid2(&c).map_err(Error::Vcpu)
     }
 
+    /// One line on what this vCPU is doing: running or halted, where, and
+    /// which devices it has been touching.
+    fn report(&self, stats: &mut ExitStats) {
+        let state = match self.fd.get_mp_state().map(|m| m.mp_state) {
+            Ok(kvm_bindings::KVM_MP_STATE_RUNNABLE) => "running",
+            Ok(kvm_bindings::KVM_MP_STATE_HALTED) => "halted (waiting for an interrupt)",
+            Ok(kvm_bindings::KVM_MP_STATE_UNINITIALIZED) | Ok(kvm_bindings::KVM_MP_STATE_INIT_RECEIVED) => {
+                "not started by the guest yet"
+            }
+            Ok(_) => "other",
+            Err(_) => "unknown",
+        };
+        let rip = self.fd.get_regs().map(|r| r.rip).unwrap_or(0);
+        let mode = self.fd.get_sregs().map(|s| {
+            if s.efer & (1 << 10) != 0 {
+                "64-bit"
+            } else if s.cr0 & 1 != 0 {
+                "protected"
+            } else {
+                "real"
+            }
+        });
+        log::info!(
+            "health: vcpu{} {state}, rip {rip:#x} ({}), {}",
+            self.id,
+            mode.unwrap_or("?"),
+            stats.summary()
+        );
+    }
+
     /// Run until the VM is asked to stop or the guest shuts down.
     pub fn run(mut self) {
+        let mut stats = ExitStats::default();
         while !self.control.should_exit() {
             match self.fd.run() {
                 Ok(exit) => match exit {
                     VcpuExit::IoIn(port, data) => {
+                        stats.note("io-in", port as u64);
                         if !self.io_bus.read(port as u64, data) {
                             data.fill(0xff);
                         }
                     }
                     VcpuExit::IoOut(port, data) => {
+                        stats.note("io-out", port as u64);
                         // Port 0x80 is POST codes; everything unclaimed is ignored.
                         let _ = self.io_bus.write(port as u64, data);
                     }
                     VcpuExit::MmioRead(addr, data) => {
+                        stats.note("mmio-read", addr);
                         if !self.mmio_bus.read(addr, data) {
                             log::trace!("vcpu{}: unclaimed MMIO read {addr:#x}", self.id);
                             data.fill(0xff);
                         }
                     }
                     VcpuExit::MmioWrite(addr, data) => {
+                        stats.note("mmio-write", addr);
                         if !self.mmio_bus.write(addr, data) {
                             log::trace!("vcpu{}: unclaimed MMIO write {addr:#x}", self.id);
                         }
@@ -102,7 +180,9 @@ impl Vcpu {
                         log::debug!("vcpu{}: unhandled exit {other:?}", self.id);
                     }
                 },
-                Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => {}
+                // Kicked for a health report.
+                Err(e) if e.errno() == libc::EINTR => self.report(&mut stats),
+                Err(e) if e.errno() == libc::EAGAIN => {}
                 Err(e) => {
                     log::error!("vcpu{}: KVM_RUN failed: {e}", self.id);
                     self.control.request_stop();

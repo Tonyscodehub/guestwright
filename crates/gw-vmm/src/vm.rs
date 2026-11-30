@@ -420,6 +420,7 @@ impl Vm {
     }
 
     pub fn start(&mut self) -> Result<()> {
+        crate::vcpu::install_kick_handler();
         for vcpu in self.vcpus.drain(..) {
             let name = format!("vcpu{}", vcpu.id);
             let h = std::thread::Builder::new()
@@ -428,6 +429,26 @@ impl Vm {
                 .map_err(|e| Error::Io("spawning vCPU thread", e))?;
             self.threads.push(h);
         }
+        // Every 10 s, kick each vCPU out of the guest for a one-line report.
+        use std::os::unix::thread::JoinHandleExt;
+        let threads: Vec<libc::pthread_t> = self.threads.iter().map(|h| h.as_pthread_t()).collect();
+        let control = self.control.clone();
+        std::thread::Builder::new()
+            .name("health".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                if control.should_exit() {
+                    return;
+                }
+                for t in &threads {
+                    // SAFETY: the vCPU threads outlive this loop (the process
+                    // exits when the VM stops).
+                    unsafe {
+                        libc::pthread_kill(*t, crate::vcpu::kick_signal());
+                    }
+                }
+            })
+            .map_err(|e| Error::Io("spawning health thread", e))?;
         Ok(())
     }
 

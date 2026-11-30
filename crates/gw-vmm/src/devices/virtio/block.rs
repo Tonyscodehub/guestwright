@@ -39,6 +39,10 @@ pub struct Block {
     acked: u64,
     /// Logical block size advertised to the driver (2048 for ISO images).
     block_size: Option<u32>,
+    name: String,
+    read_bytes: u64,
+    written_bytes: u64,
+    last_report: Option<std::time::Instant>,
 }
 
 impl Block {
@@ -58,6 +62,10 @@ impl Block {
             interrupt: None,
             acked: 0,
             block_size: None,
+            name,
+            read_bytes: 0,
+            written_bytes: 0,
+            last_report: None,
         })
     }
 
@@ -213,6 +221,14 @@ impl VirtioDevice for Block {
                     .map(|d| (d.addr(), d.len(), d.is_write_only()))
                     .collect();
                 let (status, written) = self.handle(&mem, &descs);
+                if status == S_OK {
+                    let data: u64 = descs[1..descs.len().saturating_sub(1)].iter().map(|d| d.1 as u64).sum();
+                    if written > 0 {
+                        self.read_bytes += data;
+                    } else {
+                        self.written_bytes += data;
+                    }
+                }
                 if let Some(&(status_addr, _, true)) = descs.last() {
                     let _ = mem.write_obj(status, status_addr);
                 }
@@ -225,6 +241,17 @@ impl VirtioDevice for Block {
         if used_any {
             if let Some(i) = &self.interrupt {
                 i.signal(INT_USED_RING);
+            }
+            // Activity for the health log, at most every 10 s.
+            let now = std::time::Instant::now();
+            if self.last_report.is_none_or(|t| now.duration_since(t).as_secs() >= 10) {
+                self.last_report = Some(now);
+                log::info!(
+                    "health: {} – {:.1} MB read, {:.1} MB written so far",
+                    self.name,
+                    self.read_bytes as f64 / 1e6,
+                    self.written_bytes as f64 / 1e6
+                );
             }
         }
     }
