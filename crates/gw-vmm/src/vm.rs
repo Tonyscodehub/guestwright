@@ -13,7 +13,7 @@ use vmm_sys_util::eventfd::EventFd;
 use crate::devices::bus::{Bus, SharedDevice};
 use crate::devices::irq::{spawn_resampler, LevelIrq};
 use crate::devices::display::{BochsDisplay, SharedFb};
-use crate::devices::legacy::{Cmos, HostClock, IrqTrigger, SerialPort};
+use crate::devices::legacy::{spawn_rtc_timer, Cmos, HostClock, IrqTrigger, SerialPort};
 use crate::devices::ps2::I8042;
 use crate::devices::fw_cfg::{self, DebugCon, FwCfg};
 use crate::devices::pci::piix::{IsaBridge, PmFunction};
@@ -305,9 +305,10 @@ impl Vm {
         };
         let ps2 = Arc::new(Mutex::new(I8042::new(control.clone(), edge_irq(1)?, edge_irq(12)?)));
         io_bus.insert(ps2.clone(), 0x60, 5).map_err(dev_err)?;
-        io_bus
-            .insert(Arc::new(Mutex::new(Cmos::new(mem_bytes, Box::new(HostClock)))), 0x70, 2)
-            .map_err(dev_err)?;
+        let cmos = Cmos::new(mem_bytes, Box::new(HostClock));
+        // RTC interrupts on IRQ 8: Windows' clock tick when there's no HPET.
+        spawn_rtc_timer(cmos.rtc(), edge_irq(8)?, control.clone()).map_err(|e| Error::Io("starting the RTC", e))?;
+        io_bus.insert(Arc::new(Mutex::new(cmos)), 0x70, 2).map_err(dev_err)?;
 
         io_bus.insert(Arc::new(Mutex::new(DebugCon::default())), 0x402, 1).map_err(dev_err)?;
         if let Some(f) = fw_cfg {

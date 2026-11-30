@@ -65,7 +65,7 @@ impl Block {
             name,
             read_bytes: 0,
             written_bytes: 0,
-            last_report: None,
+            last_report: Some(std::time::Instant::now()),
         })
     }
 
