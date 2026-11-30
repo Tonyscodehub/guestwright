@@ -4,6 +4,7 @@
 //! virtualisation (plus the in-kernel PIC, IOAPIC, LAPIC and PIT); everything
 //! else – firmware handoff, device models, buses – lives here.
 
+pub mod acpi;
 pub mod devices;
 pub mod layout;
 pub mod vcpu;

@@ -30,6 +30,8 @@ pub struct KernelSpec<'a> {
     pub kernel: &'a Path,
     pub initrd: Option<&'a Path>,
     pub cmdline: &'a str,
+    /// Where the ACPI RSDP is, if we built tables.
+    pub rsdp: Option<u64>,
 }
 
 /// Load the kernel, initrd and command line; write the zero page.
@@ -102,6 +104,9 @@ pub fn load_linux(mem: &GuestMemoryMmap, spec: &KernelSpec, mem_bytes: u64) -> R
         params.e820_table[i].r#type = *kind;
     }
     params.e820_entries = map.len() as u8;
+    if let Some(rsdp) = spec.rsdp {
+        params.acpi_rsdp_addr = rsdp;
+    }
 
     mem.write_obj(BootParams(params), ZERO_PAGE_START)
         .map_err(|_| Error::Setup("writing zero page"))?;
@@ -114,13 +119,12 @@ pub fn load_linux(mem: &GuestMemoryMmap, spec: &KernelSpec, mem_bytes: u64) -> R
     Ok(entry)
 }
 
-/// Default kernel command line for phase 0 guests.
-pub fn default_cmdline(virtio_devices: &[(u64, u32)]) -> String {
-    let mut s = String::from("console=ttyS0 reboot=k panic=1 pci=off nomodeset");
-    for (addr, irq) in virtio_devices {
-        s.push_str(&format!(" virtio_mmio.device=4K@{addr:#x}:{irq}"));
-    }
-    s
+/// Default kernel command line. Everything else (PCI, ACPI power-off and
+/// reset) comes from the ACPI tables, so the guest needs no hints.
+/// Deliberately no `panic=`: Ubuntu's initramfs refuses to give a rescue
+/// shell when it's set.
+pub fn default_cmdline() -> String {
+    String::from("console=ttyS0")
 }
 
 #[cfg(test)]
@@ -133,11 +137,11 @@ mod tests {
     }
 
     #[test]
-    fn cmdline_lists_virtio_devices() {
-        let c = default_cmdline(&[(0xd000_0000, 5), (0xd000_1000, 6)]);
-        assert!(c.contains("virtio_mmio.device=4K@0xd0000000:5"));
-        assert!(c.contains("virtio_mmio.device=4K@0xd0001000:6"));
+    fn default_cmdline_has_no_panic_setting() {
+        let c = default_cmdline();
         assert!(c.starts_with("console=ttyS0"));
+        assert!(!c.contains("panic="));
+        assert!(!c.contains("pci=off"));
     }
 
     #[test]
@@ -152,6 +156,7 @@ mod tests {
             kernel: &k,
             initrd: None,
             cmdline: "console=ttyS0",
+            rsdp: None,
         };
         assert!(load_linux(&mem, &spec, 64 << 20).is_err());
     }

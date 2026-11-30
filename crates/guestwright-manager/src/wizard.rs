@@ -99,9 +99,8 @@ impl Wizard {
             0 if self.name.trim().is_empty() => Some("Give the VM a name.".into()),
             0 if lib.name_taken(&self.name, None) => Some(format!("A VM called '{}' already exists.", self.name.trim())),
             3 if !self.boot.uefi && self.boot.kernel.trim().is_empty() => Some("Choose a kernel to boot.".into()),
-            3 if !self.boot.uefi && !PathBuf::from(self.boot.kernel.trim()).is_file() => {
-                Some("That kernel file doesn't exist.".into())
-            }
+            3 if !self.boot.uefi => forms::file_problem(&self.boot.kernel)
+                .or_else(|| forms::file_problem(&self.boot.initrd)),
             4 if self.disk == DiskChoice::Existing && !PathBuf::from(self.existing_disk.trim()).is_file() => {
                 Some("That disk image doesn't exist.".into())
             }

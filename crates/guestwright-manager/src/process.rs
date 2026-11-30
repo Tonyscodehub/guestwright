@@ -17,8 +17,6 @@ const SCROLLBACK: usize = 5000;
 const LOG_LINES: usize = 2000;
 /// Exit status the CLI uses for "the guest rebooted".
 pub const EXIT_GUEST_RESET: i32 = 3;
-/// Ctrl-A X: the CLI's console escape for a clean stop.
-const STOP_SEQUENCE: &[u8] = b"\x01x";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunState {
@@ -151,11 +149,15 @@ impl VmProcess {
         }
     }
 
-    /// Ask the VMM to stop cleanly.
+    /// Ask the guest to shut down cleanly: the VMM presses the virtual ACPI
+    /// power button when it gets SIGTERM.
     pub fn shut_down(&mut self) {
         if matches!(self.state, RunState::Running) {
-            push_log(&self.log, "shut down requested".into());
-            self.send(STOP_SEQUENCE);
+            push_log(&self.log, "shut down requested (ACPI power button)".into());
+            // SAFETY: plain kill(2) on our own child's pid.
+            unsafe {
+                libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+            }
             self.state = RunState::ShuttingDown { since: Instant::now() };
         }
     }
@@ -294,6 +296,32 @@ mod tests {
         assert!(text.contains("Booting"), "{text}");
         assert!(text.contains("got:hello"), "{text}");
         assert!(log.lock().unwrap().iter().any(|l| l == "vmm-log"));
+    }
+
+    #[test]
+    fn shut_down_sends_sigterm() {
+        let log = Arc::new(Mutex::new(vec![]));
+        let mut p = VmProcess::spawn_command(
+            Command::new("sh").arg("-c").arg("trap 'echo got-term >&2; exit 0' TERM; while :; do sleep 0.05; done"),
+            Arc::new(Mutex::new(new_console())),
+            log.clone(),
+            || {},
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        p.shut_down();
+        assert!(matches!(p.state, RunState::ShuttingDown { .. }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(s) = p.poll_exit() {
+                break s;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(log.lock().unwrap().iter().any(|l| l == "got-term"));
     }
 
     #[test]

@@ -9,7 +9,7 @@ authors.workspace = true
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 env_logger = "0.11.12"
-gw-core = { version = "0.1.0", path = "../gw-core" }
-gw-vmm = { version = "0.1.0", path = "../gw-vmm" }
+gw-core = { path = "../gw-core" }
+gw-vmm = { path = "../gw-vmm" }
 libc = "0.2.191"
 log = "0.4.35"

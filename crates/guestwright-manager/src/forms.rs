@@ -186,11 +186,64 @@ impl BootForm {
             note(ui, "UEFI and Windows guests arrive in phase 2 of the VMM. You can create this VM now; Start unlocks when that lands.");
         } else {
             path_picker(ui, "Kernel (bzImage or vmlinux):", &mut self.kernel, None);
+            unreadable_help(ui, &[self.kernel.as_str(), self.initrd.as_str()]);
             path_picker(ui, "Initial ramdisk (optional):", &mut self.initrd, None);
             ui.label("Extra kernel parameters (optional):");
             ui.add(egui::TextEdit::singleline(&mut self.append).hint_text("root=/dev/vda rw").desired_width(f32::INFINITY));
         }
     }
+}
+
+/// Why a file can't be used, if it can't. Ubuntu and Pop!_OS make the kernel
+/// in /boot readable only by root, which is the usual reason.
+pub fn file_problem(path: &str) -> Option<String> {
+    let p = path.trim();
+    if p.is_empty() {
+        return None;
+    }
+    match std::fs::File::open(p) {
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Some(format!("{p} is only readable by root."))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(format!("{p} doesn't exist.")),
+        Err(e) => Some(format!("{p}: {e}")),
+    }
+}
+
+/// The commands that copy /boot files somewhere the user owns.
+pub fn copy_command(paths: &[&str]) -> String {
+    let files: Vec<&str> = paths.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    format!(
+        "mkdir -p ~/guestwright-kernel && sudo cp {} ~/guestwright-kernel/ && sudo chown $USER: ~/guestwright-kernel/*",
+        files.join(" ")
+    )
+}
+
+fn unreadable_help(ui: &mut egui::Ui, paths: &[&str]) {
+    let denied: Vec<&str> = paths
+        .iter()
+        .copied()
+        .filter(|p| matches!(std::fs::File::open(p.trim()), Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied))
+        .collect();
+    if denied.is_empty() {
+        return;
+    }
+    egui::Frame::new()
+        .fill(ui.visuals().warn_fg_color.gamma_multiply(0.12))
+        .corner_radius(4.0)
+        .inner_margin(8.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Only root can read these files").strong());
+            ui.label("Copy them somewhere you own by running this in a terminal, then choose the copies:");
+            let cmd = copy_command(&denied);
+            ui.label(RichText::new(&cmd).monospace().small());
+            if ui.button("📋 Copy command").clicked() {
+                ui.ctx().copy_text(cmd);
+            }
+        });
+    ui.add_space(6.0);
 }
 
 #[cfg(test)]
@@ -207,6 +260,14 @@ mod tests {
         ] {
             assert_eq!(BootForm::from_boot(&b).to_boot(), b);
         }
+    }
+
+    #[test]
+    fn copy_command_lists_only_given_files() {
+        let c = copy_command(&["/boot/vmlinuz", " ", "/boot/initrd.img"]);
+        assert!(c.contains("sudo cp /boot/vmlinuz /boot/initrd.img ~/guestwright-kernel/"));
+        assert!(file_problem("").is_none());
+        assert!(file_problem("/definitely/not/here").unwrap().contains("doesn't exist"));
     }
 
     #[test]

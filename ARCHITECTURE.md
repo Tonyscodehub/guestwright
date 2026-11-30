@@ -68,8 +68,9 @@ One broker on the host. Every participant (the host desktop and each guest) is a
 
 | Phase | Outcome | Status |
 |---|---|---|
-| 0 | Boot a Linux kernel to a serial console; virtio-mmio block | **Built, unit-tested; needs a KVM host to boot-test** |
-| 1 | PCI, ACPI, SMP via ACPI, virtio-pci, ioeventfd worker threads, virtio-net, vsock | Next |
+| 0 | Boot a Linux kernel to a serial console | **Done – boots Ubuntu's kernel to its initramfs, 2 vCPUs** |
+| 1 | PCI bus, ACPI tables (power-off, reset, power button, PM timer), virtio-pci block | **Built and unit-tested; awaiting boot test** |
+| 1b | ioeventfd worker threads, MSI-X, virtio-net, vsock | Next |
 | 2 | UEFI (OVMF), NVMe, display window, PS/2/xHCI input, TPM 2.0, Secure Boot: install Windows | |
 | 3 | Guestwright Tools for Windows: agent service, installer with virtio drivers | |
 | 4 | Seamless windows on Wayland, X11 fallback | Protocol and window model done |
@@ -78,6 +79,6 @@ One broker on the host. Every participant (the host desktop and each guest) is a
 
 ## Testing
 
-Everything that doesn't need `/dev/kvm` is unit-tested: page tables, GDT, MP tables, CPUID patching, E820, the device buses, CMOS/RTC, the 16550 UART, the virtio-mmio transport, and virtio-blk (driven end to end through its registers and a real split ring), plus the seamless protocol, codec, window model, and clipboard broker.
+Everything that doesn't need `/dev/kvm` is unit-tested: page tables, GDT, MP tables, CPUID patching, E820, the device buses, CMOS/RTC, the 16550 UART, the ACPI tables (walked from the RSDP with every checksum verified, and the DSDT parsed back by an AML walker), the ACPI PM block, PCI configuration space, BAR sizing and relocation, virtio-pci and virtio-mmio (each driven end to end through a real split ring to a disk read), plus the seamless protocol, codec, window model, and clipboard broker.
 
 Booting needs a Linux machine with KVM: bare metal, or a VM with nested virtualisation turned on. Run `guestwright check` first.

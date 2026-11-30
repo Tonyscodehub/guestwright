@@ -1,8 +1,8 @@
 //! virtio devices and the virtio-mmio transport (virtio 1.2, section 4.2).
 //!
-//! Phase 0 processes queues synchronously on the vCPU thread that wrote
-//! QueueNotify. Phase 1 moves each device onto its own worker thread fed by
-//! ioeventfds, and adds the PCI transport Windows needs.
+//! Queues are processed synchronously on the vCPU thread that kicked them.
+//! Disks use the PCI transport (`devices::pci::virtio`); virtio-mmio is kept
+//! for tests and microVM-style guests.
 
 pub mod block;
 pub mod mmio;
@@ -13,6 +13,8 @@ use std::sync::Arc;
 use virtio_queue::Queue;
 use vm_memory::GuestMemoryMmap;
 use vmm_sys_util::eventfd::EventFd;
+
+use crate::devices::irq::LevelIrq;
 
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 
@@ -29,24 +31,27 @@ pub const INT_CONFIG: u32 = 2;
 /// the irqfd that raises the line.
 pub struct Interrupt {
     pub status: AtomicU32,
-    irq: Option<EventFd>,
+    line: Arc<LevelIrq>,
 }
 
 impl Interrupt {
+    /// Edge-style: a plain irqfd (virtio-mmio).
     pub fn new(irq: Option<EventFd>) -> Arc<Self> {
-        Arc::new(Self {
-            status: AtomicU32::new(0),
-            irq,
-        })
+        let line = match irq {
+            Some(evt) => LevelIrq::new(evt),
+            None => LevelIrq::disconnected(),
+        };
+        Self::new_level(Arc::new(line))
+    }
+
+    /// On a level-triggered line (PCI INTx with a resampler).
+    pub fn new_level(line: Arc<LevelIrq>) -> Arc<Self> {
+        Arc::new(Self { status: AtomicU32::new(0), line })
     }
 
     pub fn signal(&self, bits: u32) {
         self.status.fetch_or(bits, Ordering::SeqCst);
-        if let Some(evt) = &self.irq {
-            if let Err(e) = evt.write(1) {
-                log::warn!("failed to raise virtio interrupt: {e}");
-            }
-        }
+        self.line.raise();
     }
 
     pub fn ack(&self, bits: u32) {

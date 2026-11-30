@@ -5,6 +5,7 @@
 
 mod check;
 mod console;
+mod signals;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -118,7 +119,11 @@ fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
         },
     };
 
+    // Handle SIGTERM/SIGINT on one thread: block them everywhere first, so
+    // the VMM's own threads inherit the mask.
+    let signals = signals::block_termination();
     let mut vm = Vm::new(&config, Box::new(std::io::stdout()))?;
+    signals::spawn_handler(signals, vm.power_button_handle(), vm.control());
     let _raw = console::RawTerminal::enter();
     console::spawn_input(vm.serial_handle(), vm.control());
     vm.start()?;

@@ -144,6 +144,12 @@ impl App {
     // ---------- actions ----------
 
     fn start(&mut self, id: &str, ctx: &egui::Context) {
+        self.start_inner(id, ctx, false);
+    }
+
+    /// `rebooting`: the guest restarted itself, so keep its previous output
+    /// on screen (a panic message just before a reboot is the useful part).
+    fn start_inner(&mut self, id: &str, ctx: &egui::Context, rebooting: bool) {
         if self.running.contains_key(id) {
             return;
         }
@@ -158,8 +164,14 @@ impl App {
             return;
         }
         let io = self.io(id);
-        // Fresh screen for each boot.
-        *io.console.lock().unwrap() = process::new_console();
+        if rebooting {
+            io.console
+                .lock()
+                .unwrap()
+                .process(b"\r\n\x1b[33m---------- guest restarted ----------\x1b[0m\r\n");
+        } else {
+            *io.console.lock().unwrap() = process::new_console();
+        }
         let wake = ctx.clone();
         match VmProcess::spawn(&self.binary, &entry.dir, io.console, io.log, move || wake.request_repaint()) {
             Ok(p) => {
@@ -234,7 +246,7 @@ impl App {
             let name = self.entry(&id).map(|e| e.def.name.clone()).unwrap_or_default();
             if status.code() == Some(EXIT_GUEST_RESET) && !was_stopping && !self.quitting {
                 self.message = Some((format!("{name} restarted."), false));
-                self.start(&id, ctx);
+                self.start_inner(&id, ctx, true);
             } else if status.success() || was_stopping {
                 self.message = Some((format!("{name} is off."), false));
             } else {

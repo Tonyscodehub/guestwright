@@ -12,7 +12,8 @@
 //! 0x000a_0000  legacy VGA / option ROM hole (reserved)
 //! 0x0010_0000  kernel (HIMEM_START)
 //! ...          RAM up to min(mem, 3 GiB)
-//! 0xc000_0000  32-bit MMIO hole: virtio-mmio, later PCI BARs, LAPIC, IOAPIC, flash
+//! 0x000e_0000  ACPI tables (RSDP first)
+//! 0xc000_0000  32-bit MMIO hole: PCI BARs, then IOAPIC, LAPIC, and (phase 2) flash
 //! 0x1_0000_0000 RAM above 4 GiB, if mem > 3 GiB
 //! ```
 
@@ -36,11 +37,35 @@ pub const MMIO_HOLE_START: u64 = 0xc000_0000;
 pub const MMIO_HOLE_END: u64 = 0x1_0000_0000;
 pub const HIGH_RAM_START: u64 = MMIO_HOLE_END;
 
-/// virtio-mmio devices: one 4 KiB window each, starting here.
-pub const VIRTIO_MMIO_BASE: u64 = 0xd000_0000;
-pub const VIRTIO_MMIO_SIZE: u64 = 0x1000;
-/// First legacy IRQ line handed to virtio-mmio devices (4 is COM1).
-pub const VIRTIO_IRQ_BASE: u32 = 5;
+/// ACPI tables live in the BIOS area, which the E820 map marks reserved.
+pub const ACPI_START: u64 = 0xe0000;
+pub const ACPI_MAX_SIZE: u64 = 0x20000;
+
+/// 32-bit PCI memory window, inside the MMIO hole, below the IOAPIC.
+pub const PCI_MMIO_START: u64 = MMIO_HOLE_START;
+pub const PCI_MMIO_END: u64 = 0xfe00_0000;
+
+/// PCI configuration mechanism #1 (CONFIG_ADDRESS at 0xCF8, data at 0xCFC);
+/// a byte write to 0xCF9 is the reset control register.
+pub const PCI_CONFIG_PORT: u16 = 0xcf8;
+pub const RESET_PORT: u16 = 0xcf9;
+pub const RESET_VALUE: u8 = 0x06;
+
+/// ACPI power management block: PM1 event (4 bytes), PM1 control (2), PM timer (4).
+pub const PM_BASE: u16 = 0x600;
+pub const PM1_CNT_OFFSET: u16 = 4;
+pub const PM_TMR_OFFSET: u16 = 8;
+pub const PM_LEN: u16 = 12;
+/// The ACPI System Control Interrupt.
+pub const SCI_IRQ: u32 = 9;
+
+/// PCI slots on bus 0 (slot 0 is the host bridge).
+pub const PCI_SLOTS: u8 = 8;
+
+/// INTA# of PCI slot `slot` is wired straight to IOAPIC pin 16 + n.
+pub const fn pci_intx_gsi(slot: u8) -> u32 {
+    16 + ((slot as u32).wrapping_sub(1) % 8)
+}
 
 pub const IOAPIC_START: u64 = 0xfec0_0000;
 pub const APIC_START: u64 = 0xfee0_0000;
@@ -65,8 +90,8 @@ pub fn ram_regions(mem_bytes: u64) -> Vec<(GuestAddress, usize)> {
     }
 }
 
-// The virtio window must sit inside the MMIO hole, below the IOAPIC.
-const _: () = assert!(VIRTIO_MMIO_BASE >= MMIO_HOLE_START && VIRTIO_MMIO_BASE < IOAPIC_START);
+const _: () = assert!(PCI_MMIO_END <= IOAPIC_START);
+const _: () = assert!(ACPI_START + ACPI_MAX_SIZE <= HIMEM_START.0);
 
 /// E820 entry types.
 pub const E820_RAM: u32 = 1;
