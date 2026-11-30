@@ -377,8 +377,27 @@ impl DisplayView {
             return;
         }
 
-        let events = ctx.input(|i| i.events.clone());
-        let mods = ctx.input(|i| i.modifiers);
+        let mut events = ctx.input(|i| i.events.clone());
+        let mut mods = ctx.input(|i| i.modifiers);
+        // After an Alt+Tab round trip the toolkit can deliver keyboard input
+        // to the main window while this one holds the pointer. While
+        // captured, take keys from there too, so typing and Ctrl+Alt (to
+        // let go) always work.
+        let in_child = ctx.viewport_id() != egui::ViewportId::ROOT;
+        if self.captured && in_child {
+            let here = ctx.input(|i| i.focused);
+            let (parent_focused, parent_events, parent_mods) =
+                ctx.input_for(ctx.parent_viewport_id(), |i| (i.focused, i.events.clone(), i.modifiers));
+            // Only when the main window really has the keyboard: otherwise
+            // its modifier state is stale (Alt from the Alt+Tab, say).
+            if parent_focused && !here {
+                events.extend(parent_events.into_iter().filter(|e| matches!(e, Event::Key { .. })));
+                mods = parent_mods;
+            }
+            // Keep both windows drawing so input is handled straight away.
+            ctx.request_repaint_of(ctx.parent_viewport_id());
+            ctx.request_repaint();
+        }
 
         // Ctrl+Alt on their own release the mouse.
         if self.captured && mods.ctrl && mods.alt && !mods.shift {
@@ -412,6 +431,21 @@ impl DisplayView {
 
         let mut dx = 0.0f32;
         let mut dy = 0.0f32;
+        // Raw motion is routed to whichever window the toolkit believes has
+        // focus, which can be the main window after an Alt+Tab round trip.
+        // While captured, take motion wherever it landed (each event goes
+        // to exactly one window, so nothing is counted twice).
+        if self.captured && self.relative && ctx.viewport_id() != egui::ViewportId::ROOT {
+            let parent = ctx.parent_viewport_id();
+            ctx.input_for(parent, |i| {
+                for e in &i.events {
+                    if let Event::MouseMoved(d) = e {
+                        dx += d.x * self.speed;
+                        dy += d.y * self.speed;
+                    }
+                }
+            });
+        }
         for e in &events {
             match e {
                 Event::Key { key, physical_key, pressed, .. } => {
