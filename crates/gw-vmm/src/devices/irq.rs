@@ -42,17 +42,40 @@ pub fn spawn_resampler(
     line: Arc<LevelIrq>,
     pending: impl Fn() -> bool + Send + 'static,
 ) -> std::io::Result<()> {
-    std::thread::Builder::new().name(name).spawn(move || loop {
-        match resample.read() {
-            Ok(_) => {
-                if pending() {
-                    line.raise();
+    std::thread::Builder::new().name(name.clone()).spawn(move || {
+        // How often the guest acknowledged the line and how often it was
+        // still pending: a line that's re-raised thousands of times a second
+        // is an interrupt storm that starves the guest.
+        let mut eois = 0u64;
+        let mut reraised = 0u64;
+        let mut since = std::time::Instant::now();
+        loop {
+            match resample.read() {
+                Ok(_) => {
+                    eois += 1;
+                    if pending() {
+                        reraised += 1;
+                        line.raise();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    log::error!("interrupt resampler stopped: {e}");
+                    return;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => {
-                log::error!("interrupt resampler stopped: {e}");
-                return;
+            let elapsed = since.elapsed();
+            if elapsed.as_secs() >= 10 {
+                if eois > 0 {
+                    log::info!(
+                        "health: {name} – {:.0} interrupts/s acknowledged, {:.0}/s still pending after EOI",
+                        eois as f64 / elapsed.as_secs_f64(),
+                        reraised as f64 / elapsed.as_secs_f64()
+                    );
+                }
+                eois = 0;
+                reraised = 0;
+                since = std::time::Instant::now();
             }
         }
     })?;
