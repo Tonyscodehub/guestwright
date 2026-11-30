@@ -247,6 +247,22 @@ impl App {
         }
     }
 
+    /// UEFI VMs have a screen; direct-boot Linux VMs only a serial console.
+    fn has_screen(&self, id: &str) -> bool {
+        self.entry(id).is_some_and(|e| matches!(e.def.boot, Boot::Uefi { .. }))
+    }
+
+    /// What a Connect window shows: the user's choice, else the screen if
+    /// there is one.
+    fn view_for(&self, id: &str) -> ConnView {
+        match self.connect_view.get(id) {
+            Some(ConnView::Screen) if !self.has_screen(id) => ConnView::Serial,
+            Some(v) => *v,
+            None if self.has_screen(id) => ConnView::Screen,
+            None => ConnView::Serial,
+        }
+    }
+
     fn connect(&mut self, id: &str) {
         self.console_windows.insert(id.to_string());
     }
@@ -774,15 +790,18 @@ impl App {
                             self.reset(&id, &ctx);
                         }
                         ui.separator();
-                        let has_screen = self.displays.contains_key(&id);
-                        let default = if has_screen { ConnView::Screen } else { ConnView::Serial };
-                        let mut view = *self.connect_view.get(&id).unwrap_or(&default);
+                        let has_screen = self.has_screen(&id);
+                        let mut view = self.view_for(&id);
+                        let before = view;
                         if has_screen {
                             ui.selectable_value(&mut view, ConnView::Screen, "🖥 Screen");
                         }
                         ui.selectable_value(&mut view, ConnView::Serial, "⌨ Serial console");
                         ui.selectable_value(&mut view, ConnView::Log, "📜 Log").on_hover_text("VMM and firmware messages");
-                        self.connect_view.insert(id.clone(), view);
+                        // Only remember a view the user actually picked.
+                        if view != before {
+                            self.connect_view.insert(id.clone(), view);
+                        }
                         ui.separator();
                         if view == ConnView::Screen {
                             if ui.add_enabled(on, egui::Button::new("Ctrl+Alt+Del")).clicked() {
@@ -802,7 +821,7 @@ impl App {
                         }
                     });
                 });
-                let view = self.connect_view.get(&id).copied().unwrap_or(ConnView::Serial);
+                let view = self.view_for(&id);
                 egui::Panel::bottom("conn-status").show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let (s, c) = self.state_text(&id);
