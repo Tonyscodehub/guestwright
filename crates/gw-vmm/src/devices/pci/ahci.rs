@@ -322,13 +322,19 @@ impl Ahci {
         self.update_irq();
     }
 
+    /// IS is a level: the ports with an enabled interrupt pending. Drivers
+    /// clear IS and PxIS in either order, so IS is recomputed rather than
+    /// latched, or a bit could stay set with nothing behind it and the line
+    /// would never drop.
     fn update_irq(&mut self) {
+        let was = self.interrupt_pending();
+        self.is = 0;
         for (i, p) in self.ports.iter().enumerate() {
             if p.is & p.ie != 0 {
                 self.is |= 1 << i;
             }
         }
-        if self.interrupt_pending() {
+        if self.interrupt_pending() && !was {
             self.diag.irqs += 1;
             self.line.raise();
         }
@@ -400,10 +406,7 @@ impl Ahci {
                     self.ghc = GHC_AE | (v & GHC_IE);
                     self.update_irq();
                 }
-                IS => {
-                    self.is &= !v;
-                    self.update_irq();
-                }
+                IS => self.update_irq(),
                 _ => {}
             }
             return;
@@ -1132,6 +1135,24 @@ mod tests {
         c[8] = 0xff;
         issue(&mut a, &mem, f, c, 255);
         assert_eq!(mem.read_obj::<u16>(GuestAddress(BUF + 6)).unwrap(), 0x10u16.to_be());
+    }
+
+    #[test]
+    fn global_status_follows_ports_whatever_the_clearing_order() {
+        let (mut a, mem, _f) = setup(false, 1 << 20);
+        a.write_reg(0x100 + P_IE, u32::MAX);
+        a.write_reg(GHC, GHC_IE);
+        let mut f = [0u8; 20];
+        f[0] = 0x27;
+        f[1] = 0x80;
+        f[2] = 0xe7;
+        issue(&mut a, &mem, f, [0; 16], 512);
+        assert!(a.interrupt_pending());
+        // IS first, then PxIS (Windows' order): the line must drop.
+        a.write_reg(IS, 1);
+        a.write_reg(0x100 + P_IS, u32::MAX);
+        assert!(!a.interrupt_pending());
+        assert_eq!(a.read_reg(IS), 0);
     }
 
     #[test]
