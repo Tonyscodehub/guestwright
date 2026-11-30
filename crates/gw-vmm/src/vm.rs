@@ -321,6 +321,37 @@ impl Vm {
         };
         let ps2 = Arc::new(Mutex::new(I8042::new(control.clone(), edge_irq(1)?, edge_irq(12)?)));
         io_bus.insert(ps2.clone(), 0x60, 5).map_err(dev_err)?;
+        {
+            // Re-signal input the guest missed, and report input flow.
+            let ps2 = ps2.clone();
+            let control = control.clone();
+            std::thread::Builder::new()
+                .name("ps2-watchdog".into())
+                .spawn(move || {
+                    let mut last = crate::devices::ps2::Ps2Stats::default();
+                    let mut since = std::time::Instant::now();
+                    while !control.should_exit() {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        ps2.lock().unwrap().tick();
+                        if since.elapsed().as_secs() >= 10 {
+                            let s = ps2.lock().unwrap().stats();
+                            if s.reads != last.reads || s.mouse_packets != last.mouse_packets || s.key_bytes != last.key_bytes {
+                                log::info!(
+                                    "health: PS/2 – {} key bytes and {} mouse packets in, {} bytes read by the guest, {} re-signalled, {} dropped",
+                                    s.key_bytes - last.key_bytes,
+                                    s.mouse_packets - last.mouse_packets,
+                                    s.reads - last.reads,
+                                    s.rescued - last.rescued,
+                                    s.dropped - last.dropped
+                                );
+                            }
+                            last = s;
+                            since = std::time::Instant::now();
+                        }
+                    }
+                })
+                .map_err(|e| Error::Io("starting the PS/2 watchdog", e))?;
+        }
         let cmos = Cmos::new(mem_bytes, Box::new(HostClock));
         // RTC interrupts on IRQ 8: Windows' clock tick when there's no HPET.
         spawn_rtc_timer(cmos.rtc(), edge_irq(8)?, control.clone()).map_err(|e| Error::Io("starting the RTC", e))?;

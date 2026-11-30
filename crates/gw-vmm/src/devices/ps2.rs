@@ -48,6 +48,12 @@ struct Mouse {
     buttons: u8,
     sample_rate: u8,
     resolution: u8,
+    /// Motion not yet sent: it's folded into one packet that goes out when
+    /// the guest has read the previous one, so a slow reader never falls
+    /// behind (stale motion would make the pointer lag for seconds).
+    acc: (i32, i32, i32),
+    /// Buttons changed since the last packet.
+    buttons_dirty: bool,
 }
 
 pub struct I8042 {
@@ -62,6 +68,19 @@ pub struct I8042 {
     last_was_cmd: bool,
     kbd: Keyboard,
     mouse: Mouse,
+    /// A read happened since the last watchdog tick.
+    read_since_tick: bool,
+    /// Counters for the health log.
+    stats: Ps2Stats,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Ps2Stats {
+    pub key_bytes: u64,
+    pub mouse_packets: u64,
+    pub reads: u64,
+    pub dropped: u64,
+    pub rescued: u64,
 }
 
 impl I8042 {
@@ -77,11 +96,14 @@ impl I8042 {
             last_was_cmd: false,
             kbd: Keyboard { scanning: true, set: 2, ..Default::default() },
             mouse: Mouse { sample_rate: 100, resolution: 2, ..Default::default() },
+            read_since_tick: false,
+            stats: Ps2Stats::default(),
         }
     }
 
     fn push(&mut self, b: u8, aux: bool) {
         if self.out.len() >= QUEUE_LIMIT {
+            self.stats.dropped += 1;
             return;
         }
         let was_empty = self.out.is_empty();
@@ -108,32 +130,45 @@ impl I8042 {
             return;
         }
         for &b in set1 {
+            self.stats.key_bytes += 1;
             self.push(b, false);
         }
     }
 
     /// Relative mouse motion (dy positive = down, as on screen) and buttons
     /// (bit 0 left, 1 right, 2 middle).
-    pub fn mouse(&mut self, mut dx: i32, mut dy: i32, wheel: i32, buttons: u8) {
+    pub fn mouse(&mut self, dx: i32, dy: i32, wheel: i32, buttons: u8) {
         if !self.mouse.reporting || self.ccb & CCB_AUX_DISABLE != 0 {
             self.mouse.buttons = buttons;
             return;
         }
+        if buttons != self.mouse.buttons {
+            self.mouse.buttons_dirty = true;
+        }
         self.mouse.buttons = buttons;
         // PS/2 counts up as positive.
-        dy = -dy;
-        while dx != 0 || dy != 0 || wheel != 0 {
-            let sx = dx.clamp(-255, 255);
-            let sy = dy.clamp(-255, 255);
-            dx -= sx;
-            dy -= sy;
-            self.mouse_packet(sx, sy, wheel);
-            if dx == 0 && dy == 0 {
-                return;
-            }
+        let a = &mut self.mouse.acc;
+        a.0 = (a.0 + dx).clamp(-4096, 4096);
+        a.1 = (a.1 - dy).clamp(-4096, 4096);
+        a.2 = (a.2 + wheel).clamp(-8, 7);
+        self.flush_mouse();
+    }
+
+    /// Send accumulated motion if no mouse packet is waiting to be read.
+    fn flush_mouse(&mut self) {
+        if self.out.iter().any(|(_, aux)| *aux) {
+            return;
         }
-        // Button change with no motion.
-        self.mouse_packet(0, 0, 0);
+        let (ax, ay, aw) = self.mouse.acc;
+        if ax == 0 && ay == 0 && aw == 0 && !self.mouse.buttons_dirty {
+            return;
+        }
+        let sx = ax.clamp(-255, 255);
+        let sy = ay.clamp(-255, 255);
+        self.mouse.acc = (ax - sx, ay - sy, 0);
+        self.mouse.buttons_dirty = false;
+        self.stats.mouse_packets += 1;
+        self.mouse_packet(sx, sy, aw);
     }
 
     fn mouse_packet(&mut self, dx: i32, dy: i32, wheel: i32) {
@@ -174,9 +209,28 @@ impl I8042 {
     fn read_data(&mut self) -> u8 {
         if let Some((b, _)) = self.out.pop_front() {
             self.last = b;
+            self.stats.reads += 1;
+            self.read_since_tick = true;
+            self.flush_mouse();
             self.notify();
         }
         self.last
+    }
+
+    /// Called every few milliseconds. If data is waiting and the guest hasn't
+    /// read anything since the last tick, signal again: an edge-triggered
+    /// interrupt that arrived while the guest had the line masked is simply
+    /// lost, and with it every byte queued behind it.
+    pub fn tick(&mut self) {
+        if !self.out.is_empty() && !self.read_since_tick {
+            self.stats.rescued += 1;
+            self.notify();
+        }
+        self.read_since_tick = false;
+    }
+
+    pub fn stats(&self) -> Ps2Stats {
+        self.stats
     }
 
     fn controller_command(&mut self, cmd: u8) {
@@ -303,6 +357,7 @@ impl I8042 {
             }
             0xf5 => {
                 self.mouse.reporting = false;
+                self.mouse.acc = (0, 0, 0);
                 self.push(ACK, true);
             }
             0xf6 => {
@@ -437,6 +492,35 @@ mod tests {
         assert_eq!(drain(&mut d), vec![ACK]);
         d.mouse(10, 3, 0, 1); // right 10, down 3, left button
         assert_eq!(drain(&mut d), vec![0x08 | 0x01 | 0x20, 10, (-3i8) as u8]);
+    }
+
+    #[test]
+    fn motion_is_merged_while_the_guest_is_behind() {
+        let (mut d, _) = dev();
+        cmd(&mut d, 0xd4);
+        out(&mut d, 0xf4);
+        drain(&mut d);
+        // Ten moves before the guest reads anything: one packet queued, the
+        // rest folded into the next.
+        for _ in 0..10 {
+            d.mouse(3, 0, 0, 0);
+        }
+        assert_eq!(d.out.len(), 3);
+        let bytes = drain(&mut d);
+        assert_eq!(bytes, vec![0x08, 3, 0, 0x08, 27, 0]);
+    }
+
+    #[test]
+    fn watchdog_signals_again_when_the_guest_misses_one() {
+        let (mut d, _) = dev();
+        d.key(&[0x1e]);
+        d.tick(); // nothing read since: signal again
+        assert_eq!(d.stats().rescued, 1);
+        drain(&mut d);
+        d.key(&[0x1e]);
+        d.read_since_tick = true;
+        d.tick(); // the guest is reading: leave it be
+        assert_eq!(d.stats().rescued, 1);
     }
 
     #[test]
