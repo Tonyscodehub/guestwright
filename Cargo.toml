@@ -9,7 +9,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.13"
+version = "0.6.14"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Tony Johncock"]
+
+# egui-winit with raw mouse motion kept for the focused window (see the note
+# in vendor/egui-winit/src/lib.rs, on_mouse_motion).
+[patch.crates-io]
+egui-winit = { path = "vendor/egui-winit" }
