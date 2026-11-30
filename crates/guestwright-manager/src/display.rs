@@ -88,6 +88,8 @@ pub struct DisplayView {
     speed: f32,
     /// Sub-pixel motion carried over to the next frame.
     residue: (f32, f32),
+    /// Size of the screen area last frame, to spot the window being resized.
+    last_size: egui::Vec2,
     typer: Typer,
 }
 
@@ -137,6 +139,7 @@ impl DisplayView {
                 .filter(|v| *v > 0.0 && *v < 20.0)
                 .unwrap_or(1.0),
             residue: (0.0, 0.0),
+            last_size: egui::Vec2::ZERO,
             typer: Typer {
                 open: false,
                 text: String::new(),
@@ -338,6 +341,13 @@ impl DisplayView {
         let scale = (avail.x / w).min(avail.y / h).max(0.1);
         let size = egui::vec2(w * scale, h * scale);
         let (outer, response) = ui.allocate_exact_size(avail, Sense::click());
+        // Resizing or maximising the window can leave the compositor's pointer
+        // lock in a state where motion stops arriving. Let go cleanly; one
+        // click captures again with a fresh lock.
+        if self.captured && self.last_size != egui::Vec2::ZERO && (self.last_size - outer.size()).length() > 1.0 {
+            self.release(&ctx);
+        }
+        self.last_size = outer.size();
         let rect = egui::Rect::from_center_size(outer.center(), size);
         let painter = ui.painter_at(outer);
         painter.rect_filled(outer, 0.0, Color32::from_gray(20));
