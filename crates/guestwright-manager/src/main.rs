@@ -36,6 +36,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Guestwright Manager",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc, lib)))),
+        Box::new(|cc| Ok(Box::new(app::Shell::new(app::App::new(cc, lib))))),
     )
 }

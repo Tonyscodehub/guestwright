@@ -25,6 +25,10 @@ struct Mapping {
     ino: u64,
 }
 
+// SAFETY: the mapping is read-only and owned by this struct; the pointer is
+// only dereferenced through &self.
+unsafe impl Send for Mapping {}
+
 impl Mapping {
     fn open(path: &Path) -> Option<Self> {
         let f = std::fs::File::open(path).ok()?;
@@ -419,8 +423,6 @@ impl DisplayView {
                 events.extend(parent_events.into_iter().filter(|e| matches!(e, Event::Key { .. })));
                 mods = parent_mods;
             }
-            // Keep both windows drawing so input is handled straight away.
-            ctx.request_repaint_of(ctx.parent_viewport_id());
             ctx.request_repaint();
         }
 

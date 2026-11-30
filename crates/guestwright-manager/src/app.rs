@@ -769,112 +769,119 @@ impl App {
         }
     }
 
-    fn console_windows(&mut self, ctx: &egui::Context) {
+    /// Connect windows to show: (VM id, viewport id, title).
+    pub fn connect_windows(&mut self) -> Vec<(String, egui::ViewportId, String)> {
         let ids: Vec<String> = self.console_windows.iter().cloned().collect();
+        let mut out = vec![];
         for id in ids {
             let Some(name) = self.entry(&id).map(|e| e.def.name.clone()) else {
                 self.console_windows.remove(&id);
                 continue;
             };
             let vid = egui::ViewportId::from_hash_of(("console", &id));
-            let builder = egui::ViewportBuilder::default()
-                .with_title(format!("{name} on {} – Virtual Machine Connection", self.hostname))
-                .with_inner_size([960.0, 600.0]);
-            let mut close = false;
-            ctx.show_viewport_immediate(vid, builder, |ui, _class| {
-                let ctx = ui.ctx().clone();
-                if ctx.input(|i| i.viewport().close_requested()) {
-                    close = true;
-                }
-                let on = self.running.contains_key(&id);
-                egui::Panel::top("conn-toolbar").show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(!on, egui::Button::new("▶ Start")).clicked() {
-                            self.start(&id, &ctx);
-                        }
-                        if ui.add_enabled(on, egui::Button::new("⏻ Shut Down")).clicked() {
-                            self.shut_down(&id);
-                        }
-                        if ui.add_enabled(on, egui::Button::new("⏹ Turn Off")).clicked() {
-                            self.confirm = Some(Confirm::TurnOff(id.clone()));
-                            self.confirm_in = vid;
-                        }
-                        if ui.add_enabled(on, egui::Button::new("⟲ Reset")).clicked() {
-                            self.reset(&id, &ctx);
-                        }
-                        ui.separator();
-                        let has_screen = self.has_screen(&id);
-                        let mut view = self.view_for(&id);
-                        let before = view;
-                        if has_screen {
-                            ui.selectable_value(&mut view, ConnView::Screen, "🖥 Screen");
-                        }
-                        ui.selectable_value(&mut view, ConnView::Serial, "⌨ Serial console");
-                        ui.selectable_value(&mut view, ConnView::Log, "📜 Log").on_hover_text("VMM and firmware messages");
-                        // Only remember a view the user actually picked.
-                        if view != before {
-                            self.connect_view.insert(id.clone(), view);
-                        }
-                        ui.separator();
-                        if view == ConnView::Screen {
-                            if ui.add_enabled(on, egui::Button::new("Ctrl+Alt+Del")).clicked() {
-                                if let Some(d) = self.displays.get_mut(&id) {
-                                    d.ctrl_alt_del();
-                                }
-                            }
-                            if ui.add_enabled(on, egui::Button::new("⊞ Win")).on_hover_text("Press the Windows key").clicked() {
-                                if let Some(d) = self.displays.get_mut(&id) {
-                                    d.windows_key();
-                                }
-                            }
-                            if ui
-                                .add_enabled(on, egui::Button::new("⌨ Type text…"))
-                                .on_hover_text("Paste text from your desktop and have it typed into the VM")
-                                .clicked()
-                            {
-                                if let Some(d) = self.displays.get_mut(&id) {
-                                    d.open_typer(ui.ctx());
-                                }
-                            }
-                        } else if ui.add_enabled(on, egui::Button::new("Send reboot")).on_hover_text("Types `reboot` at the serial console").clicked() {
-                            if let Some(p) = self.running.get_mut(&id) {
-                                p.send(b"reboot\r");
+            out.push((id, vid, format!("{name} on {} – Virtual Machine Connection", self.hostname)));
+        }
+        out
+    }
+
+    /// One Connect window's contents. It runs as its own (deferred) viewport,
+    /// so it keeps drawing when the main window is hidden behind it: on
+    /// Wayland a hidden window is barely redrawn, and a window drawn as part
+    /// of it would crawl along with it.
+    pub fn connect_window_ui(&mut self, ui: &mut egui::Ui, id: &str, vid: egui::ViewportId) {
+        let id = id.to_string();
+        let mut close = false;
+            let ctx = ui.ctx().clone();
+            if ctx.input(|i| i.viewport().close_requested()) {
+                close = true;
+            }
+            let on = self.running.contains_key(&id);
+            egui::Panel::top("conn-toolbar").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!on, egui::Button::new("▶ Start")).clicked() {
+                        self.start(&id, &ctx);
+                    }
+                    if ui.add_enabled(on, egui::Button::new("⏻ Shut Down")).clicked() {
+                        self.shut_down(&id);
+                    }
+                    if ui.add_enabled(on, egui::Button::new("⏹ Turn Off")).clicked() {
+                        self.confirm = Some(Confirm::TurnOff(id.clone()));
+                        self.confirm_in = vid;
+                    }
+                    if ui.add_enabled(on, egui::Button::new("⟲ Reset")).clicked() {
+                        self.reset(&id, &ctx);
+                    }
+                    ui.separator();
+                    let has_screen = self.has_screen(&id);
+                    let mut view = self.view_for(&id);
+                    let before = view;
+                    if has_screen {
+                        ui.selectable_value(&mut view, ConnView::Screen, "🖥 Screen");
+                    }
+                    ui.selectable_value(&mut view, ConnView::Serial, "⌨ Serial console");
+                    ui.selectable_value(&mut view, ConnView::Log, "📜 Log").on_hover_text("VMM and firmware messages");
+                    // Only remember a view the user actually picked.
+                    if view != before {
+                        self.connect_view.insert(id.clone(), view);
+                    }
+                    ui.separator();
+                    if view == ConnView::Screen {
+                        if ui.add_enabled(on, egui::Button::new("Ctrl+Alt+Del")).clicked() {
+                            if let Some(d) = self.displays.get_mut(&id) {
+                                d.ctrl_alt_del();
                             }
                         }
-                    });
-                });
-                let view = self.view_for(&id);
-                egui::Panel::bottom("conn-status").show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (s, c) = self.state_text(&id);
-                        ui.label(RichText::new(format!("Status: {s}")).color(c));
-                        if view == ConnView::Screen && on {
-                            if let Some(d) = self.displays.get(&id) {
-                                ui.separator();
-                                ui.label(d.hint());
+                        if ui.add_enabled(on, egui::Button::new("⊞ Win")).on_hover_text("Press the Windows key").clicked() {
+                            if let Some(d) = self.displays.get_mut(&id) {
+                                d.windows_key();
                             }
                         }
-                    });
-                });
-                egui::CentralPanel::default().show(ui, |ui| match view {
-                    ConnView::Log => self.log_view(ui, &id),
-                    ConnView::Serial => self.console_view(ui, &id, on),
-                    ConnView::Screen => {
-                        if !on {
-                            self.console_view(ui, &id, false);
-                        } else if let Some(d) = self.displays.get_mut(&id) {
-                            d.show(ui, true);
-                            d.typer_window(ui.ctx());
+                        if ui
+                            .add_enabled(on, egui::Button::new("⌨ Type text…"))
+                            .on_hover_text("Paste text from your desktop and have it typed into the VM")
+                            .clicked()
+                        {
+                            if let Some(d) = self.displays.get_mut(&id) {
+                                d.open_typer(ui.ctx());
+                            }
+                        }
+                    } else if ui.add_enabled(on, egui::Button::new("Send reboot")).on_hover_text("Types `reboot` at the serial console").clicked() {
+                        if let Some(p) = self.running.get_mut(&id) {
+                            p.send(b"reboot\r");
                         }
                     }
                 });
-                if self.confirm.is_some() && self.confirm_in == vid {
-                    self.confirm_dialog(&ctx);
+            });
+            let view = self.view_for(&id);
+            egui::Panel::bottom("conn-status").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (s, c) = self.state_text(&id);
+                    ui.label(RichText::new(format!("Status: {s}")).color(c));
+                    if view == ConnView::Screen && on {
+                        if let Some(d) = self.displays.get(&id) {
+                            ui.separator();
+                            ui.label(d.hint());
+                        }
+                    }
+                });
+            });
+            egui::CentralPanel::default().show(ui, |ui| match view {
+                ConnView::Log => self.log_view(ui, &id),
+                ConnView::Serial => self.console_view(ui, &id, on),
+                ConnView::Screen => {
+                    if !on {
+                        self.console_view(ui, &id, false);
+                    } else if let Some(d) = self.displays.get_mut(&id) {
+                        d.show(ui, true);
+                        d.typer_window(ui.ctx());
+                    }
                 }
             });
-            if close {
-                self.console_windows.remove(&id);
+            if self.confirm.is_some() && self.confirm_in == vid {
+                self.confirm_dialog(&ctx);
             }
+        if close {
+            self.console_windows.remove(&id);
         }
     }
 
@@ -1036,8 +1043,8 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl App {
+    pub fn root_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
 
@@ -1090,6 +1097,40 @@ impl eframe::App for App {
         });
 
         self.dialogs(&ctx);
-        self.console_windows(&ctx);
+    }
+}
+
+/// The app as eframe sees it: the state is shared with the Connect windows,
+/// which draw on their own schedule.
+pub struct Shell {
+    app: Arc<Mutex<App>>,
+}
+
+impl Shell {
+    pub fn new(app: App) -> Self {
+        Self { app: Arc::new(Mutex::new(app)) }
+    }
+}
+
+impl eframe::App for Shell {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let windows = {
+            let mut app = self.app.lock().unwrap();
+            app.root_ui(ui);
+            app.connect_windows()
+        };
+        for (id, vid, title) in windows {
+            let app = self.app.clone();
+            let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([960.0, 600.0]);
+            ui.ctx().show_viewport_deferred(vid, builder, move |ui, _class| {
+                app.lock().unwrap().connect_window_ui(ui, &id, vid);
+            });
+        }
+    }
+
+    /// Runs even while the main window is hidden, so VMs that reboot are
+    /// still restarted and exits noticed.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.app.lock().unwrap().poll(ctx);
     }
 }
