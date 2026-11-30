@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/gw-vmm", "crates/gw-seamless", "crates/guestwright"]
+members = [
+    "crates/gw-vmm",
+    "crates/gw-seamless",
+    "crates/gw-core",
+    "crates/guestwright",
+    "crates/guestwright-manager",
+]
 
 [workspace.package]
 version = "0.1.0"

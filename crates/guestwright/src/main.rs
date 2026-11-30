@@ -31,9 +31,12 @@ enum Command {
 
 #[derive(clap::Args)]
 struct RunArgs {
+    /// Run a saved VM: the folder containing its vm.toml.
+    #[arg(long, value_name = "FOLDER", conflicts_with_all = ["kernel", "initrd", "disks", "append", "cmdline"])]
+    vm: Option<PathBuf>,
     /// Kernel to boot: bzImage or uncompressed vmlinux (ELF).
-    #[arg(long)]
-    kernel: PathBuf,
+    #[arg(long, required_unless_present = "vm")]
+    kernel: Option<PathBuf>,
     /// Initial ramdisk.
     #[arg(long)]
     initrd: Option<PathBuf>,
@@ -55,6 +58,9 @@ struct RunArgs {
     cmdline: Option<String>,
 }
 
+/// Exit status meaning "the guest rebooted": the manager restarts the VM.
+const EXIT_GUEST_RESET: u8 = 3;
+
 fn parse_disk(spec: &str) -> anyhow::Result<DiskConfig> {
     let (path, ro) = match spec.rsplit_once(',') {
         Some((p, "ro")) => (p, true),
@@ -68,19 +74,48 @@ fn parse_disk(spec: &str) -> anyhow::Result<DiskConfig> {
     })
 }
 
-fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
-    let config = VmConfig {
-        mem_mib: args.mem,
-        vcpus: args.cpus,
-        kernel: args.kernel,
-        initrd: args.initrd,
-        cmdline: args.cmdline,
-        extra_cmdline: args.append,
-        disks: args
+/// Turn a saved VM definition into a VMM configuration.
+fn config_from_def(dir: &std::path::Path) -> anyhow::Result<VmConfig> {
+    use gw_core::vmdef::{Boot, VmDef};
+    let def = VmDef::load(dir)?;
+    def.validate()?;
+    if let Some(why) = def.start_blocker() {
+        anyhow::bail!("{} can't start yet: {why}", def.name);
+    }
+    let Boot::DirectKernel { kernel, initrd, append } = def.boot else {
+        unreachable!("start_blocker covers every other boot mode")
+    };
+    Ok(VmConfig {
+        mem_mib: def.memory_mib,
+        vcpus: def.cpus,
+        kernel,
+        initrd,
+        cmdline: None,
+        extra_cmdline: (!append.trim().is_empty()).then_some(append),
+        disks: def
             .disks
             .iter()
-            .map(|d| parse_disk(d))
-            .collect::<anyhow::Result<_>>()?,
+            .map(|d| DiskConfig { path: VmDef::resolve(dir, &d.path), read_only: d.read_only })
+            .collect(),
+    })
+}
+
+fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
+    let config = match &args.vm {
+        Some(dir) => config_from_def(dir)?,
+        None => VmConfig {
+            mem_mib: args.mem,
+            vcpus: args.cpus,
+            kernel: args.kernel.expect("clap requires --kernel without --vm"),
+            initrd: args.initrd,
+            cmdline: args.cmdline,
+            extra_cmdline: args.append,
+            disks: args
+                .disks
+                .iter()
+                .map(|d| parse_disk(d))
+                .collect::<anyhow::Result<_>>()?,
+        },
     };
 
     let mut vm = Vm::new(&config, Box::new(std::io::stdout()))?;
@@ -89,12 +124,17 @@ fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
     vm.start()?;
     let reason = vm.wait();
     drop(_raw);
-    match reason {
-        ExitReason::Reset => eprintln!("\r\n[guestwright] guest reset – VM stopped"),
-        ExitReason::Stopped => eprintln!("\r\n[guestwright] VM stopped"),
-    }
     // vCPU threads may still be inside KVM_RUN; exiting the process tears them down.
-    Ok(ExitCode::SUCCESS)
+    match reason {
+        ExitReason::Reset => {
+            eprintln!("\r\n[guestwright] guest reset – VM stopped");
+            Ok(ExitCode::from(EXIT_GUEST_RESET))
+        }
+        ExitReason::Stopped => {
+            eprintln!("\r\n[guestwright] VM stopped");
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -140,5 +180,35 @@ mod tests {
             "guestwright", "run", "--kernel", "k", "--append", "a", "--cmdline", "b"
         ])
         .is_err());
+        assert!(Cli::try_parse_from(["guestwright", "run"]).is_err(), "needs --kernel or --vm");
+        Cli::try_parse_from(["guestwright", "run", "--vm", "/tmp/x"]).unwrap();
+        assert!(Cli::try_parse_from(["guestwright", "run", "--vm", "/tmp/x", "--kernel", "k"]).is_err());
+    }
+
+    #[test]
+    fn saved_vm_becomes_config() {
+        use gw_core::vmdef::*;
+        let d = std::env::temp_dir().join(format!("gw-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        VmDef {
+            name: "t".into(),
+            id: "1".into(),
+            guest_os: GuestOs::Linux,
+            cpus: 3,
+            memory_mib: 1536,
+            boot: Boot::DirectKernel { kernel: "/k".into(), initrd: None, append: "quiet".into() },
+            disks: vec![Disk { path: "disk0.img".into(), read_only: true }],
+            tpm: false,
+            notes: String::new(),
+            created: 0,
+        }
+        .save(&d)
+        .unwrap();
+        let c = config_from_def(&d).unwrap();
+        assert_eq!((c.vcpus, c.mem_mib), (3, 1536));
+        assert_eq!(c.disks[0].path, d.join("disk0.img"));
+        assert!(c.disks[0].read_only);
+        assert_eq!(c.extra_cmdline.as_deref(), Some("quiet"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

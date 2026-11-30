@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Guestwright Manager
+GenericName=Virtual Machine Manager
+Comment=Create and run virtual machines
+Exec=guestwright-manager
+Icon=guestwright
+Terminal=false
+Categories=System;Emulator;
+Keywords=VM;virtual machine;hypervisor;KVM;
+StartupWMClass=guestwright-manager

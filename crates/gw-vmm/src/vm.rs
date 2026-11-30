@@ -114,7 +114,11 @@ pub struct Vm {
 impl Vm {
     pub fn new(config: &VmConfig, serial_out: Box<dyn Write + Send>) -> Result<Self> {
         config.validate()?;
-        let kvm = Kvm::new().map_err(Error::Kvm)?;
+        let kvm = Kvm::new().map_err(|e| match e.errno() {
+            libc::ENOENT => Error::Setup("KVM isn't available on this host (/dev/kvm is missing) – run `guestwright check`"),
+            libc::EACCES => Error::Setup("no permission to use /dev/kvm – add yourself to the kvm group and log in again"),
+            _ => Error::Kvm(e),
+        })?;
         for cap in [Cap::Irqchip, Cap::UserMemory, Cap::SetTssAddr, Cap::Irqfd, Cap::Pit2] {
             if !kvm.check_extension(cap) {
                 return Err(Error::Setup("host KVM lacks a required capability"));
@@ -312,6 +316,6 @@ mod tests {
             return;
         }
         let r = Vm::new(&VmConfig::default(), Box::new(std::io::sink()));
-        assert!(matches!(r, Err(Error::Kvm(_))));
+        assert!(matches!(r, Err(Error::Setup(m)) if m.contains("/dev/kvm")));
     }
 }

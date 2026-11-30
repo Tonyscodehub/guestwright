@@ -1,0 +1,17 @@
+[package]
+name = "guestwright-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+eframe = "0.37.0"
+egui_extras = "0.37.0"
+gw-core = { version = "0.1.0", path = "../gw-core" }
+libc = "0.2.191"
+rfd = "0.18.0"
+vt100 = "0.18.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"

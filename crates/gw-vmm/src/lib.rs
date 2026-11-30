@@ -19,9 +19,9 @@ pub use vm::{DiskConfig, ExitReason, Vm, VmConfig};
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("KVM: {0}")]
-    Kvm(#[source] kvm_ioctls::Error),
+    Kvm(kvm_ioctls::Error),
     #[error("vCPU: {0}")]
-    Vcpu(#[source] kvm_ioctls::Error),
+    Vcpu(kvm_ioctls::Error),
     #[error("guest memory: {0}")]
     Memory(String),
     #[error("VM setup: {0}")]
@@ -29,7 +29,7 @@ pub enum Error {
     #[error("kernel: {0}")]
     Kernel(String),
     #[error("{0}: {1}")]
-    Io(&'static str, #[source] std::io::Error),
+    Io(&'static str, std::io::Error),
     #[error("device: {0}")]
     Device(String),
 }
