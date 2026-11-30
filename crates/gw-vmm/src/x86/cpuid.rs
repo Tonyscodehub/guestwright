@@ -65,7 +65,9 @@ const KVM_RELOCATED: u32 = 0x4000_0100;
 ///
 /// This is QEMU's hv-time, hv-relaxed, hv-vapic, hv-vpindex and
 /// hv-spinlocks set.
-pub fn add_hyperv(cpuid: &mut CpuId) {
+/// `synic`: KVM's SynIC is enabled on this vCPU, so offer it and the
+/// synthetic timers (including direct mode) and the frequency MSRs.
+pub fn add_hyperv(cpuid: &mut CpuId, synic: bool) {
     // Move KVM's leaves out of the way.
     for e in cpuid.as_mut_slice().iter_mut() {
         if e.function == KVM_BASE {
@@ -93,6 +95,22 @@ pub fn add_hyperv(cpuid: &mut CpuId) {
     const REFERENCE_TSC: u32 = 1 << 9;
     const APIC_ACCESS_RECOMMENDED: u32 = 1 << 3;
     const RELAXED_TIMING: u32 = 1 << 5;
+    const SYNIC: u32 = 1 << 2;
+    const SYNTHETIC_TIMERS: u32 = 1 << 3;
+    const FREQUENCY_MSRS: u32 = 1 << 11;
+    // EDX of leaf 3.
+    const FREQUENCY_MSRS_AVAILABLE: u32 = 1 << 8;
+    const STIMER_DIRECT_MODE: u32 = 1 << 19;
+    // Leaf 4: don't use SynIC auto-EOI, which would disable APIC
+    // virtualisation in KVM.
+    const DEPRECATING_AEOI: u32 = 1 << 9;
+    let base = TIME_REF_COUNT | APIC_ACCESS | HYPERCALL | VP_INDEX | REFERENCE_TSC | FREQUENCY_MSRS;
+    let (features, features_edx) = if synic {
+        (base | SYNIC | SYNTHETIC_TIMERS, FREQUENCY_MSRS_AVAILABLE | STIMER_DIRECT_MODE)
+    } else {
+        (base, FREQUENCY_MSRS_AVAILABLE)
+    };
+    let recommendations = APIC_ACCESS_RECOMMENDED | RELAXED_TIMING | if synic { DEPRECATING_AEOI } else { 0 };
     let entries = [
         // Max leaf, then "Microsoft Hv".
         leaf(KVM_BASE, KVM_BASE + 4, sig(b"Micr"), sig(b"osof"), sig(b"t Hv")),
@@ -100,9 +118,9 @@ pub fn add_hyperv(cpuid: &mut CpuId) {
         leaf(KVM_BASE + 1, sig(b"Hv#1"), 0, 0, 0),
         // Version: build 7100, 6.1 (what QEMU reports).
         leaf(KVM_BASE + 2, 0x0000_1bbc, 0x0006_0001, 0, 0),
-        leaf(KVM_BASE + 3, TIME_REF_COUNT | APIC_ACCESS | HYPERCALL | VP_INDEX | REFERENCE_TSC, 0, 0, 0),
+        leaf(KVM_BASE + 3, features, 0, 0, features_edx),
         // Recommendations; EBX = spinlock retries before notifying: never.
-        leaf(KVM_BASE + 4, APIC_ACCESS_RECOMMENDED | RELAXED_TIMING, 0xffff_ffff, 0, 0),
+        leaf(KVM_BASE + 4, recommendations, 0xffff_ffff, 0, 0),
     ];
     for e in entries {
         if cpuid.push(e).is_err() {
@@ -156,7 +174,7 @@ mod tests {
             kvm_cpuid_entry2 { function: KVM_BASE + 1, eax: 0xff, ..Default::default() },
         ])
         .unwrap();
-        add_hyperv(&mut c);
+        add_hyperv(&mut c, true);
         let find = |f: u32| c.as_slice().iter().find(|e| e.function == f).copied();
         let hv = find(KVM_BASE).unwrap();
         let mut name = vec![];
@@ -166,11 +184,24 @@ mod tests {
         assert_eq!(name, b"Microsoft Hv");
         assert_eq!(hv.eax, KVM_BASE + 4);
         assert_eq!(find(KVM_BASE + 1).unwrap().eax, u32::from_le_bytes(*b"Hv#1"));
-        assert_ne!(find(KVM_BASE + 3).unwrap().eax & (1 << 9), 0, "reference TSC page");
+        let features = find(KVM_BASE + 3).unwrap();
+        assert_ne!(features.eax & (1 << 9), 0, "reference TSC page");
+        assert_eq!(features.eax & 0b1100, 0b1100, "SynIC and synthetic timers");
+        assert_ne!(features.edx & (1 << 19), 0, "direct-mode timers");
+        assert_ne!(find(KVM_BASE + 4).unwrap().eax & (1 << 9), 0, "no auto-EOI");
         let kvm = find(KVM_RELOCATED).unwrap();
         assert_eq!(kvm.ebx, 0x4b4d_564b, "KVM signature kept");
         assert_eq!(kvm.eax, KVM_RELOCATED + 1);
         assert_eq!(find(KVM_RELOCATED + 1).unwrap().eax, 0xff);
+    }
+
+    #[test]
+    fn no_synic_means_no_timers_offered() {
+        let mut c = CpuId::from_entries(&[]).unwrap();
+        add_hyperv(&mut c, false);
+        let f = c.as_slice().iter().find(|e| e.function == KVM_BASE + 3).unwrap();
+        assert_eq!(f.eax & 0b1100, 0);
+        assert_eq!(f.edx & (1 << 19), 0);
     }
 
     #[test]

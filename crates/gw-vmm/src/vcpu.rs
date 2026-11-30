@@ -92,7 +92,26 @@ impl Vcpu {
         let mut c = supported.clone();
         cpuid::patch(&mut c, self.id, count);
         if hyperv {
-            cpuid::add_hyperv(&mut c);
+            // SynIC (KVM's in-kernel synthetic interrupt controller) brings
+            // the synthetic timers: Windows' clock tick then comes from the
+            // host's timers inside KVM, with no exits to us, instead of the
+            // emulated RTC.
+            let cap = kvm_bindings::kvm_enable_cap { cap: kvm_bindings::KVM_CAP_HYPERV_SYNIC2, ..Default::default() };
+            // GUESTWRIGHT_SYNIC=0 turns them off, in case of trouble.
+            let wanted = std::env::var("GUESTWRIGHT_SYNIC").map_or(true, |v| v != "0");
+            let synic = wanted && match self.fd.enable_cap(&cap) {
+                Ok(()) => true,
+                Err(e) => {
+                    if self.id == 0 {
+                        log::warn!("Hyper-V synthetic timers unavailable ({e}); Windows will use the RTC");
+                    }
+                    false
+                }
+            };
+            if synic && self.id == 0 {
+                log::info!("Hyper-V synthetic timers on (KVM SynIC)");
+            }
+            cpuid::add_hyperv(&mut c, synic);
         }
         self.fd.set_cpuid2(&c).map_err(Error::Vcpu)
     }
