@@ -28,6 +28,7 @@ pub enum RunState {
 
 pub struct VmProcess {
     child: Child,
+    runtime_files: Vec<PathBuf>,
     stdin: Option<ChildStdin>,
     pub log: Arc<Mutex<Vec<String>>>,
     pub started: Instant,
@@ -79,16 +80,25 @@ impl VmProcess {
     pub fn spawn(
         binary: &Path,
         vm_dir: &Path,
+        id: &str,
         console: Arc<Mutex<vt100::Parser>>,
         log: Arc<Mutex<Vec<String>>>,
         on_output: impl Fn() + Send + Sync + Clone + 'static,
     ) -> std::io::Result<Self> {
-        Self::spawn_command(
-            Command::new(binary).arg("run").arg("--vm").arg(vm_dir),
+        let (shm, sock) = runtime_paths(id);
+        let mut p = Self::spawn_command(
+            Command::new(binary)
+                .arg("run")
+                .arg("--vm")
+                .arg(vm_dir)
+                .env("GUESTWRIGHT_DISPLAY", &shm)
+                .env("GUESTWRIGHT_CONTROL", &sock),
             console,
             log,
             on_output,
-        )
+        )?;
+        p.runtime_files = vec![shm, sock];
+        Ok(p)
     }
 
     pub fn spawn_command(
@@ -134,6 +144,7 @@ impl VmProcess {
 
         Ok(Self {
             stdin: child.stdin.take(),
+            runtime_files: vec![],
             child,
             log,
             started: Instant::now(),
@@ -207,7 +218,16 @@ impl Drop for VmProcess {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+        for f in &self.runtime_files {
+            let _ = std::fs::remove_file(f);
+        }
     }
+}
+
+/// Where a VM's shared display file and control socket live while it runs.
+pub fn runtime_paths(id: &str) -> (PathBuf, PathBuf) {
+    let dir = gw_core::display::runtime_dir();
+    (dir.join(format!("guestwright-{id}.fb")), dir.join(format!("guestwright-{id}.sock")))
 }
 
 pub fn proc_cpu_ticks(pid: u32) -> Option<u64> {

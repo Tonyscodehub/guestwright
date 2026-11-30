@@ -70,9 +70,8 @@ pub fn fadt(dsdt: u64, facs: u64) -> Vec<u8> {
     put(96, &0x65u16.to_le_bytes()); // P_LVL2_LAT > 100: C2 not supported
     put(98, &0x3e9u16.to_le_bytes()); // P_LVL3_LAT > 1000: C3 not supported
     put(108, &[0x32]); // CENTURY register in CMOS
-    // IAPC_BOOT_ARCH: legacy devices present, no VGA. The 8042 bit stays
-    // clear until phase 2 brings a real PS/2 controller.
-    put(109, &(0x0001u16 | 0x0004).to_le_bytes());
+    // IAPC_BOOT_ARCH: legacy devices, an 8042 PS/2 controller, no VGA.
+    put(109, &(0x0001u16 | 0x0002 | 0x0004).to_le_bytes());
     // Flags: WBINVD, PROC_C1, SLP_BUTTON (no fixed sleep button),
     // RESET_REG_SUP. PWR_BUTTON stays clear: we have a fixed power button.
     let flags: u32 = (1 << 0) | (1 << 2) | (1 << 5) | (1 << 10);
@@ -168,7 +167,23 @@ pub fn dsdt(pci_slots: u8, window: (u64, u64)) -> Vec<u8> {
     let r_crs = Name(Path("_CRS"), &rtc_crs);
     let rtc = Device(Path("RTC"), vec![&r_hid, &r_crs]);
 
-    let sb = Scope(Path("\\_SB"), vec![&pci0, &com1, &rtc]);
+    // PS/2 keyboard and mouse behind the 8042.
+    let kbd_hid = EisaId("PNP0303");
+    let kbd_crs = ResourceTemplate(vec![
+        Resource::Io { base: 0x60, len: 1 },
+        Resource::Io { base: 0x64, len: 1 },
+        Resource::Irq(1),
+    ]);
+    let k_hid = Name(Path("_HID"), &kbd_hid);
+    let k_crs = Name(Path("_CRS"), &kbd_crs);
+    let ps2k = Device(Path("PS2K"), vec![&k_hid, &k_crs]);
+    let mouse_hid = EisaId("PNP0F13");
+    let mouse_crs = ResourceTemplate(vec![Resource::Irq(12)]);
+    let m_hid = Name(Path("_HID"), &mouse_hid);
+    let m_crs = Name(Path("_CRS"), &mouse_crs);
+    let ps2m = Device(Path("PS2M"), vec![&m_hid, &m_crs]);
+
+    let sb = Scope(Path("\\_SB"), vec![&pci0, &com1, &rtc, &ps2k, &ps2m]);
 
     // \_S5: SLP_TYP for soft-off.
     let s5v = Int(SLP_TYP_S5 as u64);
@@ -581,7 +596,7 @@ mod tests {
         let d = dsdt(PCI_SLOTS, WIN);
         let mut seen = vec![];
         walk_terms(&d[36..], 0, &mut seen);
-        for n in ["_SB_", "PCI0", "_HID", "_CRS", "_PRT", "COM1", "RTC_", "_S5_"] {
+        for n in ["_SB_", "PCI0", "_HID", "_CRS", "_PRT", "COM1", "RTC_", "PS2K", "PS2M", "_S5_"] {
             assert!(seen.iter().any(|s| s.contains(n)), "{n} missing from {seen:?}");
         }
     }

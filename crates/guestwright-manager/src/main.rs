@@ -2,6 +2,8 @@
 
 mod app;
 mod console;
+mod display;
+mod keymap;
 mod forms;
 mod process;
 mod settings;

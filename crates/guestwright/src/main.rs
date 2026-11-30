@@ -5,6 +5,7 @@
 
 mod check;
 mod console;
+mod input;
 mod signals;
 
 use std::path::PathBuf;
@@ -102,6 +103,8 @@ fn config_from_def(dir: &std::path::Path) -> anyhow::Result<VmConfig> {
                     .map_err(|e| anyhow::anyhow!("copying {}: {e}", template.display()))?;
             }
             config.firmware = Some(Firmware { code, vars });
+            // UEFI guests get a display; the Manager tells us where to share it.
+            config.display = Some(std::env::var_os("GUESTWRIGHT_DISPLAY").map(std::path::PathBuf::from));
             // The install ISO goes first, so firmware finds it before blank disks.
             if let Some(iso) = iso {
                 disks.insert(0, DiskConfig { path: iso, read_only: true, cdrom: true });
@@ -128,6 +131,7 @@ fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
                 .map(|d| parse_disk(d))
                 .collect::<anyhow::Result<_>>()?,
             firmware: None,
+            display: None,
         },
     };
 
@@ -136,6 +140,10 @@ fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
     let signals = signals::block_termination();
     let mut vm = Vm::new(&config, Box::new(std::io::stdout()))?;
     signals::spawn_handler(signals, vm.power_button_handle(), vm.control());
+    if let Some(sock) = std::env::var_os("GUESTWRIGHT_CONTROL") {
+        input::spawn(sock.into(), vm.input_handle(), vm.power_button_handle())
+            .map_err(|e| anyhow::anyhow!("control socket: {e}"))?;
+    }
     let _raw = console::RawTerminal::enter();
     console::spawn_input(vm.serial_handle(), vm.control());
     vm.start()?;

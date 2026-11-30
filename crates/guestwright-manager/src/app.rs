@@ -13,7 +13,8 @@ use gw_core::hostcheck::{self, Status};
 use gw_core::library::{Broken, Entry, Library};
 
 use crate::process::{self, format_uptime, RunState, VmProcess, EXIT_GUEST_RESET};
-use crate::{console, forms, settings, wizard};
+use crate::{console, display, forms, settings, wizard};
+use gw_core::vmdef::Boot;
 
 /// How long a clean shutdown may take before we suggest Turn Off.
 const SHUTDOWN_PATIENCE: Duration = Duration::from_secs(15);
@@ -38,6 +39,13 @@ impl Io {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnView {
+    Screen,
+    Serial,
+    Log,
+}
+
 enum Confirm {
     Delete(String),
     TurnOff(String),
@@ -56,8 +64,10 @@ pub struct App {
     confirm: Option<Confirm>,
     /// Which window the confirmation belongs in (the one the action came from).
     confirm_in: egui::ViewportId,
-    /// Connect windows currently showing the VMM log instead of the console.
-    connect_log: BTreeSet<String>,
+    /// What each Connect window is showing.
+    connect_view: HashMap<String, ConnView>,
+    /// Guest screens, for VMs with a display.
+    displays: HashMap<String, display::DisplayView>,
     host: Vec<hostcheck::Item>,
     host_ok: bool,
     show_host: bool,
@@ -98,7 +108,8 @@ impl App {
             settings: None,
             confirm: None,
             confirm_in: egui::ViewportId::ROOT,
-            connect_log: BTreeSet::new(),
+            connect_view: HashMap::new(),
+            displays: HashMap::new(),
             host,
             host_ok,
             // First thing a new user needs to know if VMs can't run here.
@@ -182,7 +193,14 @@ impl App {
             *io.console.lock().unwrap() = process::new_console();
         }
         let wake = ctx.clone();
-        match VmProcess::spawn(&self.binary, &entry.dir, io.console, io.log, move || wake.request_repaint()) {
+        if matches!(entry.def.boot, Boot::Uefi { .. }) {
+            let (shm, sock) = process::runtime_paths(id);
+            self.displays
+                .entry(id.to_string())
+                .or_insert_with(|| display::DisplayView::new(shm, sock))
+                .reset();
+        }
+        match VmProcess::spawn(&self.binary, &entry.dir, id, io.console, io.log, move || wake.request_repaint()) {
             Ok(p) => {
                 self.running.insert(id.to_string(), p);
                 self.message = Some((format!("Started {}.", entry.def.name), false));
@@ -756,31 +774,56 @@ impl App {
                             self.reset(&id, &ctx);
                         }
                         ui.separator();
-                        let showing_log = self.connect_log.contains(&id);
-                        if ui.selectable_label(showing_log, "📜 Log").on_hover_text("Show the VMM and firmware log").clicked() {
-                            if showing_log {
-                                self.connect_log.remove(&id);
-                            } else {
-                                self.connect_log.insert(id.clone());
-                            }
+                        let has_screen = self.displays.contains_key(&id);
+                        let default = if has_screen { ConnView::Screen } else { ConnView::Serial };
+                        let mut view = *self.connect_view.get(&id).unwrap_or(&default);
+                        if has_screen {
+                            ui.selectable_value(&mut view, ConnView::Screen, "🖥 Screen");
                         }
-                        if ui.button("Send Ctrl+Alt+Del").on_hover_text("Reboots most Linux guests").clicked() {
-                            // Serial consoles have no Ctrl+Alt+Del; send the SysRq-free equivalent.
+                        ui.selectable_value(&mut view, ConnView::Serial, "⌨ Serial console");
+                        ui.selectable_value(&mut view, ConnView::Log, "📜 Log").on_hover_text("VMM and firmware messages");
+                        self.connect_view.insert(id.clone(), view);
+                        ui.separator();
+                        if view == ConnView::Screen {
+                            if ui.add_enabled(on, egui::Button::new("Ctrl+Alt+Del")).clicked() {
+                                if let Some(d) = self.displays.get_mut(&id) {
+                                    d.ctrl_alt_del();
+                                }
+                            }
+                            if ui.add_enabled(on, egui::Button::new("⊞ Win")).on_hover_text("Press the Windows key").clicked() {
+                                if let Some(d) = self.displays.get_mut(&id) {
+                                    d.windows_key();
+                                }
+                            }
+                        } else if ui.add_enabled(on, egui::Button::new("Send reboot")).on_hover_text("Types `reboot` at the serial console").clicked() {
                             if let Some(p) = self.running.get_mut(&id) {
                                 p.send(b"reboot\r");
                             }
                         }
                     });
                 });
+                let view = self.connect_view.get(&id).copied().unwrap_or(ConnView::Serial);
                 egui::Panel::bottom("conn-status").show(ui, |ui| {
-                    let (s, c) = self.state_text(&id);
-                    ui.label(RichText::new(format!("Status: {s}")).color(c));
+                    ui.horizontal(|ui| {
+                        let (s, c) = self.state_text(&id);
+                        ui.label(RichText::new(format!("Status: {s}")).color(c));
+                        if view == ConnView::Screen && on {
+                            if let Some(d) = self.displays.get(&id) {
+                                ui.separator();
+                                ui.label(d.hint());
+                            }
+                        }
+                    });
                 });
-                egui::CentralPanel::default().show(ui, |ui| {
-                    if self.connect_log.contains(&id) {
-                        self.log_view(ui, &id);
-                    } else {
-                        self.console_view(ui, &id, on);
+                egui::CentralPanel::default().show(ui, |ui| match view {
+                    ConnView::Log => self.log_view(ui, &id),
+                    ConnView::Serial => self.console_view(ui, &id, on),
+                    ConnView::Screen => {
+                        if !on {
+                            self.console_view(ui, &id, false);
+                        } else if let Some(d) = self.displays.get_mut(&id) {
+                            d.show(ui, true);
+                        }
                     }
                 });
                 if self.confirm.is_some() && self.confirm_in == vid {

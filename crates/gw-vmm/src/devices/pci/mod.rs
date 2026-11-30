@@ -54,8 +54,15 @@ impl ConfigSpace {
         (self.regs[4 + index] & !0xf) as u64
     }
 
+    /// A 32-bit prefetchable memory BAR (framebuffers).
+    pub fn add_prefetchable_bar(&mut self, index: usize, size: u32) {
+        self.add_mem_bar(index, size);
+        self.regs[4 + index] |= 0x8;
+    }
+
     pub fn set_bar_address(&mut self, index: usize, addr: u64) {
-        self.regs[4 + index] = (addr as u32) & !0xf;
+        // The low four bits are type flags, not address.
+        self.regs[4 + index] = ((addr as u32) & !0xf) | (self.regs[4 + index] & 0xf);
     }
 
     /// INTA#, and the interrupt line value firmware would have written.
@@ -291,6 +298,9 @@ impl PciRoot {
             }
             // Firmware leaves memory decoding on.
             d.config_mut().write(1, 0, &[0x07]);
+            // Let the device react to its initial placement (e.g. map a framebuffer).
+            d.config_written(1);
+            d.config_written(4);
         }
         self.functions.write().unwrap().push(dev.clone());
         self.slots[slot as usize][func as usize] = Some(dev);
@@ -498,6 +508,17 @@ mod tests {
         r.write(0, &(0x8000_0000u32 | 1 << 11 | 1 << 2).to_le_bytes());
         r.write(4, &[0x07]);
         assert_eq!(cfg_read(&mut r, 1, 1) & 0xffff, 0x07);
+    }
+
+    #[test]
+    fn prefetchable_flag_survives_relocation() {
+        let mut c = ConfigSpace::new(1, 2, 0, 0, (0, 0));
+        c.add_prefetchable_bar(0, 1 << 24);
+        c.set_bar_address(0, 0xc100_0000);
+        assert_eq!(c.read(4), 0xc100_0008);
+        c.write(4, 0, &0xffff_ffffu32.to_le_bytes());
+        assert_eq!(c.read(4), 0xff00_0008, "size probe keeps the flag");
+        assert_eq!(c.bar_address(0), 0xff00_0000);
     }
 
     #[test]

@@ -1,0 +1,371 @@
+//! The guest's screen in the Connect window, with keyboard and mouse input.
+//!
+//! The VMM shares the framebuffer through a file (see
+//! `gw_core::display`); we map it read-only and redraw when it changes.
+//! Input goes back over the VM's control socket as PS/2 scancodes and
+//! relative mouse motion. Clicking the screen captures the mouse;
+//! Ctrl+Alt releases it.
+
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+
+use eframe::egui::{self, Color32, ColorImage, Event, EventFilter, Modifiers, PointerButton, RichText, Sense, TextureOptions};
+use gw_core::display::{control, Mode, FB_SIZE, FILE_SIZE};
+
+use crate::keymap;
+
+/// Read-only view of the display file.
+struct Mapping {
+    ptr: *const u8,
+}
+
+impl Mapping {
+    fn open(path: &Path) -> Option<Self> {
+        let f = std::fs::File::open(path).ok()?;
+        if f.metadata().ok()?.len() < FILE_SIZE as u64 {
+            return None;
+        }
+        // SAFETY: read-only shared mapping of a file at least FILE_SIZE long.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                FILE_SIZE,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                std::os::fd::AsRawFd::as_raw_fd(&f),
+                0,
+            )
+        };
+        (ptr != libc::MAP_FAILED).then_some(Self { ptr: ptr as *const u8 })
+    }
+
+    fn mode(&self) -> Option<Mode> {
+        // SAFETY: the header page lies inside the mapping.
+        let h = unsafe { std::slice::from_raw_parts(self.ptr.add(FB_SIZE), 32) };
+        Mode::decode(h)
+    }
+
+    fn fb(&self, len: usize) -> &[u8] {
+        // SAFETY: callers only ask for len ≤ FB_SIZE (checked by Mode::drawable).
+        unsafe { std::slice::from_raw_parts(self.ptr, len.min(FB_SIZE)) }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: unmapping what open() mapped.
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, FILE_SIZE);
+        }
+    }
+}
+
+pub struct DisplayView {
+    shm: PathBuf,
+    sock: PathBuf,
+    mapping: Option<Mapping>,
+    stream: Option<UnixStream>,
+    texture: Option<egui::TextureHandle>,
+    last_frame: Vec<u8>,
+    mode: Option<Mode>,
+    captured: bool,
+    held: Modifiers,
+    buttons: u8,
+    wheel_acc: f32,
+    /// Last pointer position while captured, for working out motion.
+    last_pos: Option<egui::Pos2>,
+    /// We just warped the pointer back to the centre; ignore the jump.
+    warped: bool,
+    /// After Ctrl+Alt released the mouse, ignore modifiers until they're let go.
+    swallow_mods: bool,
+}
+
+impl DisplayView {
+    pub fn new(shm: PathBuf, sock: PathBuf) -> Self {
+        Self {
+            shm,
+            sock,
+            mapping: None,
+            stream: None,
+            texture: None,
+            last_frame: vec![],
+            mode: None,
+            captured: false,
+            held: Modifiers::NONE,
+            buttons: 0,
+            wheel_acc: 0.0,
+            last_pos: None,
+            warped: false,
+            swallow_mods: false,
+        }
+    }
+
+    /// Forget the mapping and connection (the VM restarted or stopped).
+    pub fn reset(&mut self) {
+        self.mapping = None;
+        self.stream = None;
+        self.mode = None;
+    }
+
+    pub fn send(&mut self, msg: &[u8]) {
+        if self.stream.is_none() {
+            self.stream = UnixStream::connect(&self.sock).ok();
+        }
+        if let Some(s) = &mut self.stream {
+            if s.write_all(msg).is_err() {
+                self.stream = None;
+            }
+        }
+    }
+
+    pub fn send_keys(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.send(&control::encode(control::KEY, bytes));
+        }
+    }
+
+    pub fn ctrl_alt_del(&mut self) {
+        self.send_keys(&keymap::ctrl_alt_del());
+    }
+
+    pub fn windows_key(&mut self) {
+        let mut v = keymap::bytes(keymap::LWIN, true);
+        v.extend(keymap::bytes(keymap::LWIN, false));
+        self.send_keys(&v);
+    }
+
+    /// Pull the latest frame into the texture if it changed.
+    fn refresh(&mut self, ctx: &egui::Context) {
+        if self.mapping.is_none() {
+            self.mapping = Mapping::open(&self.shm);
+        }
+        let Some(m) = &self.mapping else { return };
+        let mode = m.mode().filter(|m| m.drawable());
+        self.mode = mode;
+        let Some(mode) = mode else { return };
+        let len = mode.stride as usize * mode.height as usize;
+        let raw = m.fb(len);
+        if raw == self.last_frame.as_slice() && self.texture.is_some() {
+            return;
+        }
+        self.last_frame.clear();
+        self.last_frame.extend_from_slice(raw);
+        let (w, h) = (mode.width as usize, mode.height as usize);
+        let mut px = Vec::with_capacity(w * h);
+        for row in raw.chunks_exact(mode.stride as usize).take(h) {
+            for p in row[..w * 4].chunks_exact(4) {
+                // BGRX in memory.
+                px.push(Color32::from_rgb(p[2], p[1], p[0]));
+            }
+        }
+        let image = ColorImage::new([w, h], px);
+        match &mut self.texture {
+            Some(t) => t.set(image, TextureOptions::LINEAR),
+            None => self.texture = Some(ctx.load_texture("guest-display", image, TextureOptions::LINEAR)),
+        }
+    }
+
+    fn release(&mut self, ctx: &egui::Context) {
+        if self.captured {
+            self.captured = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
+        }
+        // Don't leave keys stuck down in the guest.
+        let mut up = vec![];
+        for (on, k) in [(self.held.shift, keymap::LSHIFT), (self.held.ctrl, keymap::LCTRL), (self.held.alt, keymap::LALT)] {
+            if on {
+                up.extend(keymap::bytes(k, false));
+            }
+        }
+        self.held = Modifiers::NONE;
+        self.send_keys(&up);
+        if self.buttons != 0 {
+            self.buttons = 0;
+            self.send(&control::mouse(0, 0, 0, 0));
+        }
+    }
+
+    fn capture(&mut self, ctx: &egui::Context) {
+        if !self.captured {
+            self.captured = true;
+            self.last_pos = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Confined));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
+        }
+    }
+
+    /// Draw the screen and handle input. `live`: the VM is running.
+    pub fn show(&mut self, ui: &mut egui::Ui, live: bool) {
+        let ctx = ui.ctx().clone();
+        if live {
+            self.refresh(&ctx);
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else if self.captured {
+            self.release(&ctx);
+        }
+
+        // Fit the guest screen into the space, keeping its shape.
+        let avail = ui.available_size();
+        let (w, h) = self.mode.map(|m| (m.width as f32, m.height as f32)).unwrap_or((1024.0, 768.0));
+        let scale = (avail.x / w).min(avail.y / h).max(0.1);
+        let size = egui::vec2(w * scale, h * scale);
+        let (outer, response) = ui.allocate_exact_size(avail, Sense::click());
+        let rect = egui::Rect::from_center_size(outer.center(), size);
+        let painter = ui.painter_at(outer);
+        painter.rect_filled(outer, 0.0, Color32::from_gray(20));
+
+        match (&self.texture, self.mode, live) {
+            (Some(t), Some(_), true) => {
+                painter.image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            (_, _, true) => {
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Waiting for the guest's display…", egui::FontId::proportional(15.0), Color32::from_gray(170));
+            }
+            _ => {}
+        }
+
+        if !live {
+            return;
+        }
+
+        // Keyboard goes to the guest whenever the screen has focus.
+        if response.clicked() {
+            response.request_focus();
+            self.capture(&ctx);
+        }
+        let focused = response.has_focus();
+        if focused {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    response.id,
+                    EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
+                )
+            });
+        }
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::WindowFocused(false)))) {
+            self.release(&ctx);
+        }
+        if !focused && !self.captured {
+            return;
+        }
+
+        let events = ctx.input(|i| i.events.clone());
+        let mods = ctx.input(|i| i.modifiers);
+
+        // Ctrl+Alt on their own release the mouse.
+        if self.captured && mods.ctrl && mods.alt && !mods.shift {
+            let other = events.iter().any(|e| matches!(e, Event::Key { pressed: true, .. }));
+            if !other {
+                self.release(&ctx);
+                self.swallow_mods = true;
+                return;
+            }
+        }
+        if self.swallow_mods {
+            if mods.shift || mods.ctrl || mods.alt {
+                return;
+            }
+            self.swallow_mods = false;
+            self.held = Modifiers::NONE;
+        }
+
+        let mut keys = vec![];
+        // Modifiers have no key events of their own in egui: diff them.
+        for (now, before, k) in [
+            (mods.shift, self.held.shift, keymap::LSHIFT),
+            (mods.ctrl, self.held.ctrl, keymap::LCTRL),
+            (mods.alt, self.held.alt, keymap::LALT),
+        ] {
+            if now != before {
+                keys.extend(keymap::bytes(k, now));
+            }
+        }
+        self.held = mods;
+
+        let mut dx = 0.0f32;
+        let mut dy = 0.0f32;
+        for e in &events {
+            match e {
+                Event::Key { key, physical_key, pressed, .. } => {
+                    if let Some(code) = keymap::scancode(physical_key.unwrap_or(*key)) {
+                        keys.extend(keymap::bytes(code, *pressed));
+                    }
+                }
+                // egui turns Ctrl+C/X/V into these; the guest wants the keys.
+                Event::Copy => keys.extend([0x2e, 0xae]),
+                Event::Cut => keys.extend([0x2d, 0xad]),
+                Event::Paste(_) => keys.extend([0x2f, 0xaf]),
+                // Motion from pointer positions rather than raw device deltas:
+                // absolute pointing devices (tablets, and the virtual mice in
+                // VMware or VirtualBox guests) report positions there.
+                Event::PointerMoved(p) if self.captured => {
+                    if let Some(last) = self.last_pos {
+                        if !self.warped {
+                            dx += p.x - last.x;
+                            dy += p.y - last.y;
+                        }
+                    }
+                    self.warped = false;
+                    self.last_pos = Some(*p);
+                }
+                Event::MouseWheel { delta, unit, .. } if self.captured => {
+                    let lines = match unit {
+                        egui::MouseWheelUnit::Point => delta.y / 40.0,
+                        egui::MouseWheelUnit::Line => delta.y,
+                        egui::MouseWheelUnit::Page => delta.y * 3.0,
+                    };
+                    self.wheel_acc += lines;
+                }
+                _ => {}
+            }
+        }
+        self.send_keys(&keys);
+
+        // Keep the hidden pointer away from the window edges so it never
+        // stops moving: put it back in the middle when it strays.
+        if self.captured {
+            if let Some(p) = self.last_pos {
+                if !outer.shrink(60.0).contains(p) {
+                    let c = outer.center();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CursorPosition(c));
+                    self.last_pos = Some(c);
+                    self.warped = true;
+                }
+            }
+        }
+
+        if self.captured {
+            let b = ctx.input(|i| {
+                (i.pointer.button_down(PointerButton::Primary) as u8)
+                    | (i.pointer.button_down(PointerButton::Secondary) as u8) << 1
+                    | (i.pointer.button_down(PointerButton::Middle) as u8) << 2
+            });
+            let wheel = self.wheel_acc.trunc();
+            self.wheel_acc -= wheel;
+            if dx != 0.0 || dy != 0.0 || wheel != 0.0 || b != self.buttons {
+                self.buttons = b;
+                // Wheel: up (content moves down, positive delta) is negative for PS/2.
+                // Points to physical pixels, so speed matches the host.
+                let ppp = ctx.pixels_per_point();
+                let msg = control::mouse(
+                    (dx * ppp).round().clamp(-32768.0, 32767.0) as i16,
+                    (dy * ppp).round().clamp(-32768.0, 32767.0) as i16,
+                    (-wheel).clamp(-8.0, 7.0) as i8,
+                    b,
+                );
+                self.send(&msg);
+            }
+        }
+    }
+
+    /// One-line hint for the toolbar.
+    pub fn hint(&self) -> RichText {
+        if self.captured {
+            RichText::new("Mouse captured – press Ctrl+Alt to release").strong()
+        } else {
+            RichText::new("Click the screen to use the keyboard and mouse").weak()
+        }
+    }
+}

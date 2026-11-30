@@ -12,7 +12,9 @@ use vmm_sys_util::eventfd::EventFd;
 
 use crate::devices::bus::{Bus, SharedDevice};
 use crate::devices::irq::{spawn_resampler, LevelIrq};
-use crate::devices::legacy::{Cmos, HostClock, I8042, IrqTrigger, SerialPort};
+use crate::devices::display::{BochsDisplay, SharedFb};
+use crate::devices::legacy::{Cmos, HostClock, IrqTrigger, SerialPort};
+use crate::devices::ps2::I8042;
 use crate::devices::fw_cfg::{self, DebugCon, FwCfg};
 use crate::devices::pci::piix::{IsaBridge, PmFunction};
 use crate::devices::pci::virtio::VirtioPci;
@@ -56,6 +58,9 @@ pub struct VmConfig {
     pub disks: Vec<DiskConfig>,
     /// Boot this firmware instead of a kernel.
     pub firmware: Option<Firmware>,
+    /// Add a display. `Some(None)`: a display nobody is watching;
+    /// `Some(Some(path))`: share its framebuffer through that file.
+    pub display: Option<Option<PathBuf>>,
 }
 
 impl Default for VmConfig {
@@ -69,6 +74,7 @@ impl Default for VmConfig {
             extra_cmdline: None,
             disks: vec![],
             firmware: None,
+            display: None,
         }
     }
 }
@@ -113,11 +119,12 @@ type SerialDevice = SerialPort<Box<dyn Write + Send>>;
 
 pub struct Vm {
     _kvm: Kvm,
-    _vm: VmFd,
+    _vm: Arc<VmFd>,
     _mem: GuestMemoryMmap,
     control: Arc<VmControl>,
     serial: Arc<Mutex<SerialDevice>>,
     pm: Arc<Mutex<PowerManagement>>,
+    ps2: Arc<Mutex<I8042>>,
     vcpus: Vec<Vcpu>,
     threads: Vec<JoinHandle<()>>,
     _roms: Vec<Rom>,
@@ -208,7 +215,7 @@ impl Vm {
                 return Err(Error::Setup("host KVM lacks a required capability"));
             }
         }
-        let vm = kvm.create_vm().map_err(Error::Kvm)?;
+        let vm = Arc::new(kvm.create_vm().map_err(Error::Kvm)?);
         vm.set_tss_address(KVM_TSS_ADDRESS as usize).map_err(Error::Kvm)?;
         vm.set_identity_map_address(KVM_IDENTITY_MAP_ADDRESS).map_err(Error::Kvm)?;
         vm.create_irq_chip().map_err(Error::Kvm)?;
@@ -290,7 +297,14 @@ impl Vm {
         vm.register_irqfd(&serial_irq, COM1_IRQ).map_err(Error::Kvm)?;
         let serial = Arc::new(Mutex::new(SerialPort::new(IrqTrigger(serial_irq), serial_out)));
         io_bus.insert(serial.clone() as SharedDevice, COM1_PORT, 8).map_err(dev_err)?;
-        io_bus.insert(Arc::new(Mutex::new(I8042::new(control.clone()))), 0x60, 5).map_err(dev_err)?;
+        // PS/2 keyboard (IRQ 1) and mouse (IRQ 12): edge-triggered ISA lines.
+        let edge_irq = |gsi: u32| -> Result<Arc<LevelIrq>> {
+            let evt = eventfd()?;
+            vm.register_irqfd(&evt, gsi).map_err(Error::Kvm)?;
+            Ok(Arc::new(LevelIrq::new(evt)))
+        };
+        let ps2 = Arc::new(Mutex::new(I8042::new(control.clone(), edge_irq(1)?, edge_irq(12)?)));
+        io_bus.insert(ps2.clone(), 0x60, 5).map_err(dev_err)?;
         io_bus
             .insert(Arc::new(Mutex::new(Cmos::new(mem_bytes, Box::new(HostClock)))), 0x70, 2)
             .map_err(dev_err)?;
@@ -317,6 +331,16 @@ impl Vm {
         root.add_function(PCI_SLOT_PIIX, 0, Arc::new(Mutex::new(IsaBridge::new()))).map_err(pci_err)?;
         let pm_fn = PmFunction::new(io_bus.clone(), pm.clone(), PM_BASE);
         root.add_function(PCI_SLOT_PIIX, 3, Arc::new(Mutex::new(pm_fn))).map_err(pci_err)?;
+        if let Some(shm) = &config.display {
+            let fb = Arc::new(SharedFb::create(shm.as_deref()).map_err(|e| Error::Io("creating the display", e))?);
+            // Memory slot after RAM and the two firmware ROMs.
+            let slot = mem.num_regions() as u32 + 2;
+            let display = BochsDisplay::new(fb, Some((vm.clone(), slot)), window);
+            root.add(PCI_SLOT_DISPLAY, Arc::new(Mutex::new(display))).map_err(pci_err)?;
+            if let Some(p) = shm {
+                log::info!("display shared at {}", p.display());
+            }
+        }
         for (i, disk) in config.disks.iter().enumerate() {
             let slot = PCI_FIRST_DEVICE_SLOT + i as u8;
             let mut blk = Block::open(&disk.path, disk.read_only || disk.cdrom)
@@ -354,7 +378,7 @@ impl Vm {
             vcpus.push(v);
         }
 
-        Ok(Self { _kvm: kvm, _vm: vm, _mem: mem, control, serial, pm, vcpus, threads: vec![], _roms: roms })
+        Ok(Self { _kvm: kvm, _vm: vm, _mem: mem, control, serial, pm, ps2, vcpus, threads: vec![], _roms: roms })
     }
 
     /// A level-triggered line on `gsi`: (line to raise, resample eventfd).
@@ -383,6 +407,11 @@ impl Vm {
     /// ACPI driver listening (e.g. still in early boot).
     pub fn power_button(&self) -> bool {
         self.pm.lock().unwrap().press_power_button()
+    }
+
+    /// The PS/2 controller, for feeding host keyboard and mouse input.
+    pub fn input_handle(&self) -> Arc<Mutex<I8042>> {
+        self.ps2.clone()
     }
 
     /// A handle that can press the power button from another thread.

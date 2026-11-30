@@ -172,8 +172,9 @@ impl VmDef {
     pub fn limitations(&self) -> Option<&'static str> {
         match self.boot {
             Boot::Uefi { .. } => Some(
-                "UEFI boot is in preview: the firmware runs on the serial console. The display, \
-                 keyboard and mouse, NVMe disk and TPM that the Windows installer needs come next.",
+                "UEFI boot is in preview. The screen, keyboard and mouse work (Connect, then click the \
+                 screen). Windows Setup can't see its disc or disk yet, and there's no TPM, until the \
+                 next step adds NVMe and a CD drive Windows has drivers for.",
             ),
             Boot::DirectKernel { .. } => None,
         }

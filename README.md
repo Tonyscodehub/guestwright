@@ -2,7 +2,7 @@
 
 A Rust hypervisor for Linux desktops, built on KVM. The goal: run Windows and Linux guests out of the box, with Windows applications appearing seamlessly on the Linux desktop and one clipboard shared between everything.
 
-**Status: phase 2, step 1.** The VMM boots a Linux kernel directly, or UEFI firmware (OVMF, in preview), with ACPI (clean power-off, reboot, and power button), a PCI bus, virtio disks on PCI, and a serial console. Guestwright Manager is the desktop console for creating and running VMs. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and the roadmap.
+**Status: phase 2, step 2.** The VMM boots a Linux kernel directly, or UEFI firmware (OVMF, in preview), with ACPI (clean power-off, reboot, and power button), a PCI bus, virtio disks on PCI, and a serial console. Guestwright Manager is the desktop console for creating and running VMs. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and the roadmap.
 
 ## Install
 
@@ -27,7 +27,7 @@ VMs live in `~/.local/share/guestwright/vms`, one folder per VM with a readable 
 
 **Shut Down** presses the guest's ACPI power button, so a full Linux install shuts down cleanly; **Turn Off** pulls the plug. When a guest reboots itself, the Manager restarts it and keeps the previous output on screen.
 
-**UEFI VMs (preview):** Windows VMs, or any VM set to UEFI, now boot the OVMF firmware (`sudo apt install ovmf`). The firmware's menus and messages appear on the console, and an install ISO is attached as a bootable CD. The display, keyboard and mouse, NVMe disk, and TPM that the Windows installer needs are the next steps. Each VM keeps its own UEFI variable store, `uefi-vars.fd`, in its folder. For now, variables reset when the VM powers off.
+**UEFI VMs (preview):** Windows VMs, or any VM set to UEFI, boot the OVMF firmware (`sudo apt install ovmf`) with a screen, PS/2 keyboard and mouse. **Connect** shows the screen; click it to send the keyboard and mouse to the guest, and press **Ctrl+Alt** to get the mouse back. The toolbar has Ctrl+Alt+Del and a Windows key, and you can switch to the serial console or the log. An install ISO is attached as a bootable CD. The NVMe disk, a CD drive Windows Setup can read, and the TPM are the next step. Each VM keeps its own UEFI variable store, `uefi-vars.fd`, in its folder. For now, variables reset when the VM powers off.
 
 Closing the Manager turns off its running VMs (it asks first).
 

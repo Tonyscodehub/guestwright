@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+gw-core = { path = "../gw-core" }
 kvm-bindings = "0.14.2"
 kvm-ioctls = "0.25.1"
 libc = "0.2.191"

@@ -1,13 +1,11 @@
 //! Legacy PC devices: 16550 UART, i8042 reset line, CMOS RTC.
 
 use std::io::Write;
-use std::sync::Arc;
 
 use vm_superio::{Serial, Trigger};
 use vmm_sys_util::eventfd::EventFd;
 
 use super::bus::BusDevice;
-use crate::VmControl;
 
 /// Fires an eventfd that KVM has registered as an irqfd.
 pub struct IrqTrigger(pub EventFd);
@@ -57,32 +55,6 @@ impl<W: Write + Send> BusDevice for SerialPort<W> {
     fn write(&mut self, offset: u64, data: &[u8]) {
         if data.len() == 1 {
             let _ = self.inner.write(offset as u8, data[0]);
-        }
-    }
-}
-
-/// Port 0x60-0x64. We only implement the CPU reset command (0xFE to 0x64),
-/// which Linux uses for `reboot=k`. Keyboard input arrives in phase 2.
-pub struct I8042 {
-    control: Arc<VmControl>,
-}
-
-impl I8042 {
-    pub fn new(control: Arc<VmControl>) -> Self {
-        Self { control }
-    }
-}
-
-impl BusDevice for I8042 {
-    fn read(&mut self, offset: u64, data: &mut [u8]) {
-        // Status register (0x64): output buffer empty, input buffer empty.
-        let _ = offset;
-        data.fill(0);
-    }
-    fn write(&mut self, offset: u64, data: &[u8]) {
-        if offset == 4 && data.first() == Some(&0xfe) {
-            log::info!("guest requested reset via i8042");
-            self.control.request_reset();
         }
     }
 }
@@ -203,7 +175,7 @@ impl BusDevice for Cmos {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     struct Fixed;
     impl Clock for Fixed {
@@ -253,14 +225,6 @@ mod tests {
             | (read(&mut c, 0x5c) as u64) << 8
             | (read(&mut c, 0x5d) as u64) << 16;
         assert_eq!(high << 16, (6u64 << 30) - crate::layout::MMIO_HOLE_START);
-    }
-
-    #[test]
-    fn i8042_reset_requests_reset() {
-        let control = Arc::new(VmControl::new().unwrap());
-        let mut k = I8042::new(control.clone());
-        k.write(4, &[0xfe]);
-        assert!(control.reset_requested());
     }
 
     #[derive(Clone, Default)]

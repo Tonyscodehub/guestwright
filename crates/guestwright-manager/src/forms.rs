@@ -183,7 +183,7 @@ impl BootForm {
             path_picker(ui, "Install from ISO image:", &mut self.iso, Some(("Disc images", &["iso"])));
             ui.checkbox(&mut self.secure_boot, "Enable Secure Boot");
             ui.add_space(6.0);
-            note(ui, "UEFI boot is in preview: the firmware runs on the serial console for now. The display, keyboard and mouse, and NVMe disk the Windows installer needs are coming next.");
+            note(ui, "UEFI boot is in preview: the screen, keyboard and mouse work. The NVMe disk, CD drive and TPM the Windows installer needs come next.");
         } else {
             path_picker(ui, "Kernel (bzImage or vmlinux):", &mut self.kernel, None);
             unreadable_help(ui, &[self.kernel.as_str(), self.initrd.as_str()]);
