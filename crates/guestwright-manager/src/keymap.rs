@@ -143,3 +143,156 @@ mod tests {
         }
     }
 }
+
+/// The keyboard layout the guest is using, for typing text into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Uk,
+    Us,
+}
+
+impl Layout {
+    pub fn label(self) -> &'static str {
+        match self {
+            Layout::Uk => "UK",
+            Layout::Us => "US",
+        }
+    }
+
+    /// A guess from the host's locale.
+    pub fn from_host() -> Self {
+        let lang = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|v| std::env::var(v).ok()).unwrap_or_default();
+        if lang.starts_with("en_US") {
+            Layout::Us
+        } else {
+            Layout::Uk
+        }
+    }
+}
+
+/// The key (and whether Shift is needed) that types `c` on `layout`, or
+/// None for characters the layout can't type directly.
+pub fn key_for_char(c: char, layout: Layout) -> Option<(u8, bool)> {
+    const ROW1: &str = "1234567890";
+    if let Some(i) = ROW1.find(c) {
+        return Some((0x02 + i as u8, false));
+    }
+    if c.is_ascii_alphabetic() {
+        let lower = c.to_ascii_lowercase();
+        let code = match lower {
+            'q' => 0x10, 'w' => 0x11, 'e' => 0x12, 'r' => 0x13, 't' => 0x14, 'y' => 0x15, 'u' => 0x16,
+            'i' => 0x17, 'o' => 0x18, 'p' => 0x19, 'a' => 0x1e, 's' => 0x1f, 'd' => 0x20, 'f' => 0x21,
+            'g' => 0x22, 'h' => 0x23, 'j' => 0x24, 'k' => 0x25, 'l' => 0x26, 'z' => 0x2c, 'x' => 0x2d,
+            'c' => 0x2e, 'v' => 0x2f, 'b' => 0x30, 'n' => 0x31, _ => 0x32, // m
+        };
+        return Some((code, c.is_ascii_uppercase()));
+    }
+    // Shared between layouts.
+    let common = match c {
+        ' ' => Some((0x39, false)),
+        '\n' => Some((0x1c, false)),
+        '\t' => Some((0x0f, false)),
+        '-' => Some((0x0c, false)),
+        '_' => Some((0x0c, true)),
+        '=' => Some((0x0d, false)),
+        '+' => Some((0x0d, true)),
+        '[' => Some((0x1a, false)),
+        '{' => Some((0x1a, true)),
+        ']' => Some((0x1b, false)),
+        '}' => Some((0x1b, true)),
+        ';' => Some((0x27, false)),
+        ':' => Some((0x27, true)),
+        '\'' => Some((0x28, false)),
+        ',' => Some((0x33, false)),
+        '<' => Some((0x33, true)),
+        '.' => Some((0x34, false)),
+        '>' => Some((0x34, true)),
+        '/' => Some((0x35, false)),
+        '?' => Some((0x35, true)),
+        '`' => Some((0x29, false)),
+        '!' => Some((0x02, true)),
+        '$' => Some((0x05, true)),
+        '%' => Some((0x06, true)),
+        '^' => Some((0x07, true)),
+        '&' => Some((0x08, true)),
+        '*' => Some((0x09, true)),
+        '(' => Some((0x0a, true)),
+        ')' => Some((0x0b, true)),
+        _ => None,
+    };
+    if common.is_some() {
+        return common;
+    }
+    match (layout, c) {
+        (Layout::Uk, '"') => Some((0x03, true)),
+        (Layout::Uk, '£') => Some((0x04, true)),
+        (Layout::Uk, '@') => Some((0x28, true)),
+        (Layout::Uk, '#') => Some((0x2b, false)),
+        (Layout::Uk, '~') => Some((0x2b, true)),
+        (Layout::Uk, '\\') => Some((0x56, false)),
+        (Layout::Uk, '|') => Some((0x56, true)),
+        (Layout::Uk, '¬') => Some((0x29, true)),
+        (Layout::Us, '"') => Some((0x28, true)),
+        (Layout::Us, '@') => Some((0x03, true)),
+        (Layout::Us, '#') => Some((0x04, true)),
+        (Layout::Us, '~') => Some((0x29, true)),
+        (Layout::Us, '\\') => Some((0x2b, false)),
+        (Layout::Us, '|') => Some((0x2b, true)),
+        _ => None,
+    }
+}
+
+/// Keystrokes that type `text`, one press/release group per character.
+/// Characters the layout can't type are skipped and returned.
+pub fn type_text(text: &str, layout: Layout) -> (Vec<Vec<u8>>, Vec<char>) {
+    let mut out = vec![];
+    let mut skipped = vec![];
+    for c in text.chars() {
+        if c == '\r' {
+            continue;
+        }
+        match key_for_char(c, layout) {
+            Some((code, shift)) => {
+                let mut k = vec![];
+                if shift {
+                    k.extend(bytes(LSHIFT, true));
+                }
+                k.extend(bytes((code, false), true));
+                k.extend(bytes((code, false), false));
+                if shift {
+                    k.extend(bytes(LSHIFT, false));
+                }
+                out.push(k);
+            }
+            None => skipped.push(c),
+        }
+    }
+    (out, skipped)
+}
+
+#[cfg(test)]
+mod typing_tests {
+    use super::*;
+
+    #[test]
+    fn types_a_windows_command() {
+        let (keys, skipped) = type_text("findstr /i \"2922\" X:\\Windows\\INF\\setupapi.dev.log", Layout::Uk);
+        assert!(skipped.is_empty());
+        // Capital X: shift down, X, X up, shift up.
+        let x = keys.iter().find(|k| k.contains(&0x2d)).unwrap();
+        assert_eq!(x, &vec![0x2a, 0x2d, 0xad, 0xaa]);
+        // UK backslash is the ISO key.
+        assert!(keys.iter().any(|k| k == &vec![0x56, 0xd6]));
+        // UK double quote is Shift+2.
+        assert!(keys.iter().any(|k| k == &vec![0x2a, 0x03, 0x83, 0xaa]));
+    }
+
+    #[test]
+    fn us_layout_differs_where_it_should() {
+        assert_eq!(key_for_char('@', Layout::Us), Some((0x03, true)));
+        assert_eq!(key_for_char('@', Layout::Uk), Some((0x28, true)));
+        assert_eq!(key_for_char('\\', Layout::Us), Some((0x2b, false)));
+        let (_, skipped) = type_text("é", Layout::Uk);
+        assert_eq!(skipped, vec!['é']);
+    }
+}

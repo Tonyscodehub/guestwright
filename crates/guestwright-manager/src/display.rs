@@ -9,6 +9,8 @@
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use eframe::egui::{self, Color32, ColorImage, Event, EventFilter, Modifiers, PointerButton, RichText, Sense, TextureOptions};
 use gw_core::display::{control, Mode, FB_SIZE, FILE_SIZE};
@@ -86,6 +88,19 @@ pub struct DisplayView {
     speed: f32,
     /// Sub-pixel motion carried over to the next frame.
     residue: (f32, f32),
+    typer: Typer,
+}
+
+/// "Type text": paste text here and it's typed into the guest as keys.
+struct Typer {
+    open: bool,
+    text: String,
+    layout: keymap::Layout,
+    /// Characters typed so far and in total, while typing.
+    progress: Arc<AtomicUsize>,
+    total: usize,
+    cancel: Arc<AtomicBool>,
+    skipped: Vec<char>,
 }
 
 /// Wayland can't warp the pointer, so capture there locks it instead and
@@ -122,6 +137,15 @@ impl DisplayView {
                 .filter(|v| *v > 0.0 && *v < 20.0)
                 .unwrap_or(1.0),
             residue: (0.0, 0.0),
+            typer: Typer {
+                open: false,
+                text: String::new(),
+                layout: keymap::Layout::from_host(),
+                progress: Arc::new(AtomicUsize::new(0)),
+                total: 0,
+                cancel: Arc::new(AtomicBool::new(false)),
+                skipped: vec![],
+            },
         }
     }
 
@@ -151,6 +175,83 @@ impl DisplayView {
 
     pub fn ctrl_alt_del(&mut self) {
         self.send_keys(&keymap::ctrl_alt_del());
+    }
+
+    /// Open "Type text", freeing the keyboard and mouse so it can be used.
+    pub fn open_typer(&mut self, ctx: &egui::Context) {
+        self.release(ctx);
+        self.typer.open = true;
+    }
+
+    fn typing(&self) -> bool {
+        self.typer.total > 0 && self.typer.progress.load(Ordering::Relaxed) < self.typer.total
+    }
+
+    /// Type `text` into the guest on its own connection, paced so a busy
+    /// guest doesn't drop keys.
+    fn start_typing(&mut self, text: &str) {
+        let (keys, skipped) = keymap::type_text(text, self.typer.layout);
+        self.typer.skipped = skipped;
+        let Ok(mut stream) = UnixStream::connect(&self.sock) else { return };
+        let progress = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.typer.progress = progress.clone();
+        self.typer.cancel = cancel.clone();
+        self.typer.total = keys.len();
+        let _ = std::thread::Builder::new().name("type-text".into()).spawn(move || {
+            for k in keys {
+                if cancel.load(Ordering::Relaxed) || stream.write_all(&control::encode(control::KEY, &k)).is_err() {
+                    break;
+                }
+                progress.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            progress.store(usize::MAX, Ordering::Relaxed);
+        });
+    }
+
+    /// The "Type text" window, if open.
+    pub fn typer_window(&mut self, ctx: &egui::Context) {
+        if !self.typer.open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Type text into the VM").open(&mut open).collapsible(false).resizable(true).default_width(460.0).show(ctx, |ui| {
+            ui.label("Paste or type text here (Ctrl+V), then click Type. It's sent as key presses, so the guest's keyboard layout must match.");
+            ui.add(egui::TextEdit::multiline(&mut self.typer.text).desired_rows(5).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+            ui.horizontal(|ui| {
+                ui.label("Guest keyboard:");
+                for l in [keymap::Layout::Uk, keymap::Layout::Us] {
+                    ui.radio_value(&mut self.typer.layout, l, l.label());
+                }
+            });
+            ui.horizontal(|ui| {
+                if self.typing() {
+                    let done = self.typer.progress.load(Ordering::Relaxed);
+                    ui.add(egui::ProgressBar::new(done as f32 / self.typer.total.max(1) as f32).desired_width(200.0).text(format!("{done} of {}", self.typer.total)));
+                    if ui.button("Stop").clicked() {
+                        self.typer.cancel.store(true, Ordering::Relaxed);
+                    }
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                } else {
+                    let text = self.typer.text.clone();
+                    if ui.add_enabled(!text.is_empty(), egui::Button::new("⌨ Type")).clicked() {
+                        self.start_typing(&text);
+                    }
+                    if ui.button("Clear").clicked() {
+                        self.typer.text.clear();
+                    }
+                }
+            });
+            if !self.typer.skipped.is_empty() {
+                let list: String = self.typer.skipped.iter().take(20).collect();
+                ui.label(RichText::new(format!("Couldn't type: {list}")).color(Color32::from_rgb(200, 120, 0)));
+            }
+        });
+        if !open {
+            self.typer.cancel.store(true, Ordering::Relaxed);
+            self.typer.open = false;
+        }
     }
 
     pub fn windows_key(&mut self) {

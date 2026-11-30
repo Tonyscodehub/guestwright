@@ -827,6 +827,15 @@ impl App {
                                     d.windows_key();
                                 }
                             }
+                            if ui
+                                .add_enabled(on, egui::Button::new("⌨ Type text…"))
+                                .on_hover_text("Paste text from your desktop and have it typed into the VM")
+                                .clicked()
+                            {
+                                if let Some(d) = self.displays.get_mut(&id) {
+                                    d.open_typer(ui.ctx());
+                                }
+                            }
                         } else if ui.add_enabled(on, egui::Button::new("Send reboot")).on_hover_text("Types `reboot` at the serial console").clicked() {
                             if let Some(p) = self.running.get_mut(&id) {
                                 p.send(b"reboot\r");
@@ -855,6 +864,7 @@ impl App {
                             self.console_view(ui, &id, false);
                         } else if let Some(d) = self.displays.get_mut(&id) {
                             d.show(ui, true);
+                            d.typer_window(ui.ctx());
                         }
                     }
                 });
