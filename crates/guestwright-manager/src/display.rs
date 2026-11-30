@@ -79,6 +79,23 @@ pub struct DisplayView {
     warped: bool,
     /// After Ctrl+Alt released the mouse, ignore modifiers until they're let go.
     swallow_mods: bool,
+    /// Lock the pointer and use raw relative motion (Wayland, which doesn't
+    /// let apps move the pointer) instead of warping it back to the centre.
+    relative: bool,
+    /// Multiplier for raw relative motion.
+    speed: f32,
+    /// Sub-pixel motion carried over to the next frame.
+    residue: (f32, f32),
+}
+
+/// Wayland can't warp the pointer, so capture there locks it instead and
+/// reads raw motion. GUESTWRIGHT_POINTER=warp or =lock overrides.
+fn use_relative_pointer() -> bool {
+    match std::env::var("GUESTWRIGHT_POINTER").as_deref() {
+        Ok("lock") => true,
+        Ok("warp") => false,
+        _ => std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
+    }
 }
 
 impl DisplayView {
@@ -98,6 +115,13 @@ impl DisplayView {
             last_pos: None,
             warped: false,
             swallow_mods: false,
+            relative: use_relative_pointer(),
+            speed: std::env::var("GUESTWRIGHT_MOUSE_SPEED")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| *v > 0.0 && *v < 20.0)
+                .unwrap_or(1.0),
+            residue: (0.0, 0.0),
         }
     }
 
@@ -191,7 +215,8 @@ impl DisplayView {
         if !self.captured {
             self.captured = true;
             self.last_pos = None;
-            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Confined));
+            let grab = if self.relative { egui::CursorGrab::Locked } else { egui::CursorGrab::Confined };
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(grab));
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
         }
     }
@@ -300,7 +325,12 @@ impl DisplayView {
                 // Motion from pointer positions rather than raw device deltas:
                 // absolute pointing devices (tablets, and the virtual mice in
                 // VMware or VirtualBox guests) report positions there.
-                Event::PointerMoved(p) if self.captured => {
+                // Locked pointer: raw device motion, already in device units.
+                Event::MouseMoved(d) if self.captured && self.relative => {
+                    dx += d.x * self.speed;
+                    dy += d.y * self.speed;
+                }
+                Event::PointerMoved(p) if self.captured && !self.relative => {
                     if let Some(last) = self.last_pos {
                         if !self.warped {
                             dx += p.x - last.x;
@@ -331,7 +361,7 @@ impl DisplayView {
 
         // Keep the hidden pointer away from the window edges so it never
         // stops moving: put it back in the middle when it strays.
-        if self.captured {
+        if self.captured && !self.relative {
             if let Some(p) = self.last_pos {
                 if !outer.shrink(60.0).contains(p) {
                     let c = outer.center();
@@ -354,10 +384,14 @@ impl DisplayView {
                 self.buttons = b;
                 // Wheel: up (content moves down, positive delta) is negative for PS/2.
                 // Points to physical pixels, so speed matches the host.
-                let ppp = ctx.pixels_per_point();
+                let ppp = if self.relative { 1.0 } else { ctx.pixels_per_point() };
+                let fx = dx * ppp + self.residue.0;
+                let fy = dy * ppp + self.residue.1;
+                let (ix, iy) = (fx.round(), fy.round());
+                self.residue = (fx - ix, fy - iy);
                 let msg = control::mouse(
-                    (dx * ppp).round().clamp(-32768.0, 32767.0) as i16,
-                    (dy * ppp).round().clamp(-32768.0, 32767.0) as i16,
+                    ix.clamp(-32768.0, 32767.0) as i16,
+                    iy.clamp(-32768.0, 32767.0) as i16,
                     (-wheel).clamp(-8.0, 7.0) as i8,
                     b,
                 );

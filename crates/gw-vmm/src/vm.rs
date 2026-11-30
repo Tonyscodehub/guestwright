@@ -16,6 +16,7 @@ use crate::devices::display::{BochsDisplay, SharedFb};
 use crate::devices::legacy::{spawn_rtc_timer, Cmos, HostClock, IrqTrigger, SerialPort};
 use crate::devices::ps2::I8042;
 use crate::devices::fw_cfg::{self, DebugCon, FwCfg};
+use crate::devices::pci::ahci::{Ahci, Drive};
 use crate::devices::pci::piix::{IsaBridge, PmFunction};
 use crate::devices::pci::virtio::VirtioPci;
 use crate::devices::pci::PciRoot;
@@ -60,6 +61,9 @@ pub struct VmConfig {
     pub firmware: Option<Firmware>,
     /// Present Hyper-V enlightenments (for Windows guests).
     pub hyperv: bool,
+    /// Put the disks on an AHCI SATA controller (DVD drives become ATAPI)
+    /// instead of virtio. Windows can install to these with no extra drivers.
+    pub sata: bool,
     /// Add a display. `Some(None)`: a display nobody is watching;
     /// `Some(Some(path))`: share its framebuffer through that file.
     pub display: Option<Option<PathBuf>>,
@@ -78,6 +82,7 @@ impl Default for VmConfig {
             firmware: None,
             display: None,
             hyperv: false,
+            sata: false,
         }
     }
 }
@@ -90,7 +95,11 @@ impl VmConfig {
         if self.mem_mib < 128 {
             return Err(Error::Setup("give the guest at least 128 MiB"));
         }
-        if self.disks.len() > (PCI_SLOTS - PCI_FIRST_DEVICE_SLOT) as usize {
+        if self.sata {
+            if self.disks.len() > crate::devices::pci::ahci::MAX_PORTS {
+                return Err(Error::Setup("a SATA controller takes at most 6 drives"));
+            }
+        } else if self.disks.len() > (PCI_SLOTS - PCI_FIRST_DEVICE_SLOT) as usize {
             return Err(Error::Setup("too many disks"));
         }
         Ok(())
@@ -345,7 +354,33 @@ impl Vm {
                 log::info!("display shared at {}", p.display());
             }
         }
-        for (i, disk) in config.disks.iter().enumerate() {
+        if config.sata && !config.disks.is_empty() {
+            let slot = PCI_FIRST_DEVICE_SLOT;
+            let mut drives = Vec::new();
+            for (i, disk) in config.disks.iter().enumerate() {
+                let d = Drive::open(&disk.path, disk.read_only, disk.cdrom, i)
+                    .map_err(|e| Error::Io("opening disk image", e))?;
+                log::info!(
+                    "SATA port {i}: {} {}",
+                    if disk.cdrom { "DVD" } else { "disk" },
+                    disk.path.display()
+                );
+                drives.push(d);
+            }
+            let (line, resample) = Self::level_irq(&vm, pci_intx_gsi(slot))?;
+            let dev = Arc::new(Mutex::new(Ahci::new(drives, mem.clone(), line.clone())));
+            {
+                let dev = dev.clone();
+                spawn_resampler(format!("pci{slot}-resample"), resample, line, move || {
+                    dev.lock().unwrap().interrupt_pending()
+                })
+                .map_err(|e| Error::Io("spawning interrupt thread", e))?;
+            }
+            root.add(slot, dev).map_err(pci_err)?;
+            log::info!("AHCI SATA controller on PCI 00:{slot:02x}.0");
+        }
+        let virtio_disks = if config.sata { &[][..] } else { &config.disks[..] };
+        for (i, disk) in virtio_disks.iter().enumerate() {
             let slot = PCI_FIRST_DEVICE_SLOT + i as u8;
             let mut blk = Block::open(&disk.path, disk.read_only || disk.cdrom)
                 .map_err(|e| Error::Io("opening disk image", e))?;

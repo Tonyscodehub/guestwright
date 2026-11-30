@@ -172,9 +172,9 @@ impl VmDef {
     pub fn limitations(&self) -> Option<&'static str> {
         match self.boot {
             Boot::Uefi { .. } => Some(
-                "UEFI boot is in preview. The screen, keyboard and mouse work (Connect, then click the \
-                 screen). Windows Setup can't see its disc or disk yet, and there's no TPM, until the \
-                 next step adds NVMe and a CD drive Windows has drivers for.",
+                "UEFI boot is in preview. Disks and the install DVD are on a SATA controller Windows has \
+                 drivers for. There's no TPM or Secure Boot yet, so Windows 11 Setup needs its \
+                 requirement checks bypassed, and UEFI settings aren't kept between restarts.",
             ),
             Boot::DirectKernel { .. } => None,
         }

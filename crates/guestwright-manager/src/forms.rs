@@ -41,7 +41,15 @@ pub fn path_picker(
         if ui.button("Browse…").clicked() {
             let mut dlg = rfd::FileDialog::new();
             if let Some((name, exts)) = filter {
-                dlg = dlg.add_filter(name, exts);
+                // GTK and portal filters match case-sensitively: offer both
+                // cases (Microsoft's ISOs are .ISO), and an escape hatch.
+                let mut all: Vec<String> = Vec::new();
+                for e in exts {
+                    all.push(e.to_lowercase());
+                    all.push(e.to_uppercase());
+                }
+                all.dedup();
+                dlg = dlg.add_filter(name, &all).add_filter("All files", &["*"]);
             }
             let start = PathBuf::from(path.as_str());
             if let Some(dir) = start.parent().filter(|d| d.is_dir()) {

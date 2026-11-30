@@ -71,8 +71,9 @@ One broker on the host. Every participant (the host desktop and each guest) is a
 | 0 | Boot a Linux kernel to a serial console | **Done – boots Ubuntu's kernel to its initramfs, 2 vCPUs** |
 | 1 | PCI bus, ACPI tables (power-off, reset, power button, PM timer), virtio-pci block | **Done – tested on Ubuntu's kernel** |
 | 2a | i440FX/PIIX machine identity, fw_cfg (CPUs, E820, ACPI table-loader), OVMF boot from ROM, ISO as a CD | **Done – Windows Boot Manager loads from the ISO** |
-| 2b | Display (bochs-display + framebuffer in the Manager), PS/2 keyboard and mouse | **Built; awaiting boot test** |
-| 2c | NVMe, a CD drive Windows can read (AHCI/ATAPI), persistent UEFI variables, TPM 2.0 | Next |
+| 2b | Display (bochs-display + framebuffer in the Manager), PS/2 keyboard and mouse | **Done – Windows Setup runs; mouse verified under X11** (Wayland pointer lock in 0.6.0) |
+| 2c | AHCI SATA controller: ATA disks and an ATAPI DVD drive, used by UEFI guests (inbox drivers in Windows and OVMF) | **Built; awaiting install test** |
+| 2d | TPM 2.0 (swtpm), persistent UEFI variables and Secure Boot, NVMe | Next |
 | 1b | ioeventfd worker threads, MSI-X, virtio-net, vsock | Next |
 | 3 | Guestwright Tools for Windows: agent service, installer with virtio drivers | |
 | 4 | Seamless windows on Wayland, X11 fallback | Protocol and window model done |

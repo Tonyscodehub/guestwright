@@ -2,7 +2,7 @@
 
 A Rust hypervisor for Linux desktops, built on KVM. The goal: run Windows and Linux guests out of the box, with Windows applications appearing seamlessly on the Linux desktop and one clipboard shared between everything.
 
-**Status: phase 2, step 2.** The VMM boots a Linux kernel directly, or UEFI firmware (OVMF, in preview), with ACPI (clean power-off, reboot, and power button), a PCI bus, virtio disks on PCI, and a serial console. Guestwright Manager is the desktop console for creating and running VMs. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and the roadmap.
+**Status: phase 2, step 3.** The VMM boots a Linux kernel directly, or UEFI firmware (OVMF, in preview), with ACPI (clean power-off, reboot, and power button), a PCI bus, virtio disks (direct boot) or a SATA controller with a DVD drive (UEFI), a display, PS/2 keyboard and mouse, and a serial console. Guestwright Manager is the desktop console for creating and running VMs. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and the roadmap.
 
 ## Install
 

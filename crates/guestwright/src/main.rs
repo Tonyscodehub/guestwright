@@ -58,6 +58,9 @@ struct RunArgs {
     /// Replace the kernel command line entirely.
     #[arg(long, conflicts_with = "append")]
     cmdline: Option<String>,
+    /// Attach the disks to an AHCI SATA controller (/dev/sda…) instead of virtio.
+    #[arg(long)]
+    sata: bool,
 }
 
 /// Exit status meaning "the guest rebooted": the manager restarts the VM.
@@ -108,6 +111,10 @@ fn config_from_def(dir: &std::path::Path) -> anyhow::Result<VmConfig> {
                     .map_err(|e| anyhow::anyhow!("copying {}: {e}", template.display()))?;
             }
             config.firmware = Some(Firmware { code, vars });
+            // SATA: Windows (and OVMF) have inbox AHCI drivers, but Windows
+            // has none for virtio.
+            // GUESTWRIGHT_SATA=0 goes back to virtio, in case of trouble.
+            config.sata = std::env::var("GUESTWRIGHT_SATA").map_or(true, |v| v != "0");
             // UEFI guests get a display; the Manager tells us where to share it.
             config.display = Some(std::env::var_os("GUESTWRIGHT_DISPLAY").map(std::path::PathBuf::from));
             // The install ISO goes first, so firmware finds it before blank disks.
@@ -138,6 +145,7 @@ fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
             firmware: None,
             display: None,
             hyperv: false,
+            sata: args.sata,
         },
     };
 

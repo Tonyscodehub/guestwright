@@ -4,6 +4,7 @@
 //! Bus 0 only, function 0 only, 32-bit memory BARs. That's enough for
 //! virtio-pci now and NVMe and display devices in phase 2.
 
+pub mod ahci;
 pub mod piix;
 pub mod virtio;
 
