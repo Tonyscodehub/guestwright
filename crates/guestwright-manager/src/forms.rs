@@ -22,7 +22,7 @@ pub fn note(ui: &mut egui::Ui, text: &str) {
         .inner_margin(8.0)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(format!("ℹ  {text}")).small());
+            ui.add(egui::Label::new(RichText::new(format!("ℹ  {text}")).small()).wrap());
         });
 }
 

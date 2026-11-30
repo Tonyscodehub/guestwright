@@ -54,6 +54,10 @@ pub struct App {
     wizard: Option<wizard::Wizard>,
     settings: Option<settings::Settings>,
     confirm: Option<Confirm>,
+    /// Which window the confirmation belongs in (the one the action came from).
+    confirm_in: egui::ViewportId,
+    /// Connect windows currently showing the VMM log instead of the console.
+    connect_log: BTreeSet<String>,
     host: Vec<hostcheck::Item>,
     host_ok: bool,
     show_host: bool,
@@ -93,6 +97,8 @@ impl App {
             wizard: None,
             settings: None,
             confirm: None,
+            confirm_in: egui::ViewportId::ROOT,
+            connect_log: BTreeSet::new(),
             host,
             host_ok,
             // First thing a new user needs to know if VMs can't run here.
@@ -323,6 +329,7 @@ impl App {
                 }
                 if ui.add_enabled(on, egui::Button::new("Turn Off…")).clicked() {
                     self.confirm = Some(Confirm::TurnOff(sel.clone().unwrap()));
+                    self.confirm_in = egui::ViewportId::ROOT;
                 }
                 if ui.add_enabled(on, egui::Button::new("Reset")).clicked() {
                     self.reset(sel.as_ref().unwrap(), &ctx);
@@ -330,6 +337,7 @@ impl App {
                 ui.separator();
                 if ui.add_enabled(has && !on, egui::Button::new("Delete…")).clicked() {
                     self.confirm = Some(Confirm::Delete(sel.clone().unwrap()));
+                    self.confirm_in = egui::ViewportId::ROOT;
                 }
             });
             ui.menu_button("View", |ui| {
@@ -377,6 +385,7 @@ impl App {
             }
             if ui.add_enabled(on, egui::Button::new("⏹ Turn Off")).clicked() {
                 self.confirm = Some(Confirm::TurnOff(sel.clone().unwrap()));
+                self.confirm_in = egui::ViewportId::ROOT;
             }
             if ui.add_enabled(on, egui::Button::new("⟲ Reset")).clicked() {
                 self.reset(sel.as_ref().unwrap(), &ctx);
@@ -471,12 +480,14 @@ impl App {
             }
             if link(ui, on, "⏹  Turn Off…") {
                 self.confirm = Some(Confirm::TurnOff(id.clone()));
+                self.confirm_in = egui::ViewportId::ROOT;
             }
             if link(ui, on, "⟲  Reset") {
                 self.reset(&id, &ctx);
             }
             if link(ui, !on, "🗑  Delete…") {
                 self.confirm = Some(Confirm::Delete(id.clone()));
+                self.confirm_in = egui::ViewportId::ROOT;
             }
         }
     }
@@ -601,19 +612,21 @@ impl App {
                 let live = self.running.contains_key(&id);
                 self.console_view(ui, &id, live);
             }
-            Tab::Log => {
-                let io = self.io(&id);
-                let log = io.log.lock().unwrap();
-                egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
-                    if log.is_empty() {
-                        ui.label(RichText::new("Nothing logged yet. Start the VM to see VMM messages here.").weak());
-                    }
-                    for l in log.iter() {
-                        ui.label(RichText::new(l).monospace().size(12.0));
-                    }
-                });
-            }
+            Tab::Log => self.log_view(ui, &id),
         }
+    }
+
+    fn log_view(&mut self, ui: &mut egui::Ui, id: &str) {
+        let io = self.io(id);
+        let log = io.log.lock().unwrap();
+        egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
+            if log.is_empty() {
+                ui.label(RichText::new("Nothing logged yet. Start the VM to see VMM and firmware messages here.").weak());
+            }
+            for l in log.iter() {
+                ui.label(RichText::new(l).monospace().size(12.0));
+            }
+        });
     }
 
     fn summary(&self, ui: &mut egui::Ui, e: &Entry) {
@@ -737,11 +750,20 @@ impl App {
                         }
                         if ui.add_enabled(on, egui::Button::new("⏹ Turn Off")).clicked() {
                             self.confirm = Some(Confirm::TurnOff(id.clone()));
+                            self.confirm_in = vid;
                         }
                         if ui.add_enabled(on, egui::Button::new("⟲ Reset")).clicked() {
                             self.reset(&id, &ctx);
                         }
                         ui.separator();
+                        let showing_log = self.connect_log.contains(&id);
+                        if ui.selectable_label(showing_log, "📜 Log").on_hover_text("Show the VMM and firmware log").clicked() {
+                            if showing_log {
+                                self.connect_log.remove(&id);
+                            } else {
+                                self.connect_log.insert(id.clone());
+                            }
+                        }
                         if ui.button("Send Ctrl+Alt+Del").on_hover_text("Reboots most Linux guests").clicked() {
                             // Serial consoles have no Ctrl+Alt+Del; send the SysRq-free equivalent.
                             if let Some(p) = self.running.get_mut(&id) {
@@ -755,8 +777,15 @@ impl App {
                     ui.label(RichText::new(format!("Status: {s}")).color(c));
                 });
                 egui::CentralPanel::default().show(ui, |ui| {
-                    self.console_view(ui, &id, on);
+                    if self.connect_log.contains(&id) {
+                        self.log_view(ui, &id);
+                    } else {
+                        self.console_view(ui, &id, on);
+                    }
                 });
+                if self.confirm.is_some() && self.confirm_in == vid {
+                    self.confirm_dialog(&ctx);
+                }
             });
             if close {
                 self.console_windows.remove(&id);
@@ -854,6 +883,12 @@ impl App {
             self.show_about &= open;
         }
 
+        if self.confirm.is_some() && self.confirm_in == egui::ViewportId::ROOT {
+            self.confirm_dialog(ctx);
+        }
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
         if let Some(c) = &self.confirm {
             let (title, body, button) = match c {
                 Confirm::Delete(id) => {
@@ -906,7 +941,7 @@ impl App {
                             p.turn_off();
                         }
                         self.running.clear();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
                     }
                 },
                 Some(false) => self.confirm = None,
@@ -925,6 +960,7 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.running.is_empty() && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm = Some(Confirm::Quit);
+            self.confirm_in = egui::ViewportId::ROOT;
         }
 
         // Shortcuts.
@@ -935,6 +971,7 @@ impl eframe::App for App {
                 }
                 if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && !self.running.contains_key(&id) {
                     self.confirm = Some(Confirm::Delete(id));
+                    self.confirm_in = egui::ViewportId::ROOT;
                 }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::F5)) {

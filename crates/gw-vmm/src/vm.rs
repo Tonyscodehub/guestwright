@@ -311,7 +311,8 @@ impl Vm {
         }
 
         // PCI: i440FX host bridge, PIIX ISA + PM at 00:01, disks from 00:03.
-        let mut root = PciRoot::new(mmio_bus.clone(), PCI_SLOTS, window, control.clone());
+        let mut root = PciRoot::new(mmio_bus.clone(), PCI_SLOTS, window, control.clone())
+            .map_err(|e| Error::Device(e.to_string()))?;
         let pci_err = |e: crate::devices::pci::PciError| Error::Device(e.to_string());
         root.add_function(PCI_SLOT_PIIX, 0, Arc::new(Mutex::new(IsaBridge::new()))).map_err(pci_err)?;
         let pm_fn = PmFunction::new(io_bus.clone(), pm.clone(), PM_BASE);

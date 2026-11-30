@@ -7,7 +7,7 @@
 pub mod piix;
 pub mod virtio;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::bus::{Bus, BusDevice};
 use crate::layout::{pci_intx_gsi, RESET_VALUE};
@@ -175,32 +175,54 @@ impl PciDevice for HostBridge {
     fn bar_write(&mut self, _: usize, _: u64, _: &[u8]) {}
 }
 
-/// Routes MMIO in one BAR to its device.
-struct BarWindow {
-    dev: SharedPci,
-    bar: usize,
+/// Decodes the whole 32-bit PCI memory window: each access goes to the
+/// function whose (enabled) BAR contains it, like real PCI devices decoding
+/// their own addresses. Firmware can move BARs in any order, including
+/// briefly overlapping, without anything going missing.
+struct MemDecoder {
+    functions: Arc<RwLock<Vec<SharedPci>>>,
+    base: u64,
 }
 
-impl BusDevice for BarWindow {
+impl MemDecoder {
+    fn find(&self, addr: u64) -> Option<(SharedPci, usize, u64)> {
+        let fns = self.functions.read().unwrap();
+        for f in fns.iter() {
+            let d = f.lock().unwrap();
+            let c = d.config();
+            if !c.memory_enabled() {
+                continue;
+            }
+            for (bar, size) in c.bars() {
+                let start = c.bar_address(bar);
+                if start != 0 && addr >= start && addr < start + size as u64 {
+                    return Some((f.clone(), bar, addr - start));
+                }
+            }
+        }
+        None
+    }
+}
+
+impl BusDevice for MemDecoder {
     fn read(&mut self, offset: u64, data: &mut [u8]) {
-        self.dev.lock().unwrap().bar_read(self.bar, offset, data);
+        match self.find(self.base + offset) {
+            Some((dev, bar, off)) => dev.lock().unwrap().bar_read(bar, off, data),
+            None => data.fill(0xff),
+        }
     }
     fn write(&mut self, offset: u64, data: &[u8]) {
-        self.dev.lock().unwrap().bar_write(self.bar, offset, data);
+        if let Some((dev, bar, off)) = self.find(self.base + offset) {
+            dev.lock().unwrap().bar_write(bar, off, data);
+        }
     }
-}
-
-struct Function {
-    dev: SharedPci,
-    /// (bar, base currently mapped on the MMIO bus)
-    mapped: Vec<(usize, u64)>,
 }
 
 /// Bus 0 behind ports 0xCF8–0xCFF. Also owns the reset control register at 0xCF9.
 pub struct PciRoot {
     address: u32,
-    slots: Vec<[Option<Function>; 8]>,
-    mmio: Bus,
+    slots: Vec<[Option<SharedPci>; 8]>,
+    functions: Arc<RwLock<Vec<SharedPci>>>,
     window: (u64, u64),
     next_mmio: u64,
     control: Arc<VmControl>,
@@ -212,21 +234,27 @@ pub enum PciError {
     Slot(u8, u8),
     #[error("out of PCI memory space")]
     NoSpace,
+    #[error("PCI memory window: {0}")]
+    Window(String),
 }
 
 impl PciRoot {
-    /// `window` is the 32-bit memory range BARs may live in.
-    pub fn new(mmio: Bus, slots: u8, window: (u64, u64), control: Arc<VmControl>) -> Self {
+    /// `window` is the 32-bit memory range BARs may live in; it's claimed on
+    /// `mmio` as a whole.
+    pub fn new(mmio: Bus, slots: u8, window: (u64, u64), control: Arc<VmControl>) -> Result<Self, PciError> {
+        let functions = Arc::new(RwLock::new(vec![]));
+        let decoder = Arc::new(Mutex::new(MemDecoder { functions: functions.clone(), base: window.0 }));
+        mmio.insert(decoder, window.0, window.1 - window.0).map_err(|e| PciError::Window(e.to_string()))?;
         let mut root = Self {
             address: 0,
             slots: (0..slots).map(|_| Default::default()).collect(),
-            mmio,
+            functions,
             window,
             next_mmio: window.0,
             control,
         };
-        root.add(0, Arc::new(Mutex::new(HostBridge::new()))).expect("slot 0 is free");
-        root
+        root.add(0, Arc::new(Mutex::new(HostBridge::new())))?;
+        Ok(root)
     }
 
     /// Plug `dev` into function 0 of `slot`. Returns its INTx GSI.
@@ -234,8 +262,8 @@ impl PciRoot {
         self.add_function(slot, 0, dev)
     }
 
-    /// Plug `dev` in at `slot`.`func`: assign its BARs (as firmware would),
-    /// map them, and wire INTA# to the slot's GSI. Returns that GSI.
+    /// Plug `dev` in at `slot`.`func`: assign its BARs (as firmware would)
+    /// and wire INTA# to the slot's GSI. Returns that GSI.
     pub fn add_function(&mut self, slot: u8, func: u8, dev: SharedPci) -> Result<u32, PciError> {
         let free = self
             .slots
@@ -246,7 +274,6 @@ impl PciRoot {
             return Err(PciError::Slot(slot, func));
         }
         let gsi = pci_intx_gsi(slot);
-        let mut mapped = vec![];
         {
             let mut d = dev.lock().unwrap();
             let bars: Vec<(usize, u32)> = d.config().bars().collect();
@@ -257,7 +284,6 @@ impl PciRoot {
                 }
                 self.next_mmio = base + size as u64;
                 d.config_mut().set_bar_address(bar, base);
-                mapped.push((bar, base));
             }
             // Devices with registers to service get INTA#; bridges get none.
             if slot != 0 && d.config().bars().count() > 0 {
@@ -266,37 +292,9 @@ impl PciRoot {
             // Firmware leaves memory decoding on.
             d.config_mut().write(1, 0, &[0x07]);
         }
-        for (bar, base) in &mapped {
-            let size = dev.lock().unwrap().config().bar_sizes[*bar] as u64;
-            let window = Arc::new(Mutex::new(BarWindow { dev: dev.clone(), bar: *bar }));
-            self.mmio.insert(window, *base, size).map_err(|_| PciError::NoSpace)?;
-        }
-        self.slots[slot as usize][func as usize] = Some(Function { dev, mapped });
+        self.functions.write().unwrap().push(dev.clone());
+        self.slots[slot as usize][func as usize] = Some(dev);
         Ok(gsi)
-    }
-
-    /// The guest rewrote a BAR: move its MMIO window.
-    fn remap(&mut self, slot: usize, func: usize, bar: usize) {
-        let window = self.window;
-        let Some(f) = self.slots[slot][func].as_mut() else { return };
-        let (new, size) = {
-            let d = f.dev.lock().unwrap();
-            (d.config().bar_address(bar), d.config().bar_sizes[bar] as u64)
-        };
-        if let Some(i) = f.mapped.iter().position(|(b, _)| *b == bar) {
-            let (_, old) = f.mapped.remove(i);
-            self.mmio.remove(old);
-        }
-        // During BAR sizing the guest writes all ones; don't map that.
-        let valid = new >= window.0 && new + size <= window.1;
-        if !valid {
-            return;
-        }
-        let bw = Arc::new(Mutex::new(BarWindow { dev: f.dev.clone(), bar }));
-        match self.mmio.insert(bw, new, size) {
-            Ok(()) => f.mapped.push((bar, new)),
-            Err(e) => log::warn!("PCI {slot:02x}.{func} BAR{bar} at {new:#x}: {e}"),
-        }
     }
 
     fn target(&self) -> Option<(usize, usize, usize)> {
@@ -319,9 +317,7 @@ impl BusDevice for PciRoot {
             _ => {
                 let off = (offset - 4) as usize;
                 let v = match self.target() {
-                    Some((dev, func, reg)) => {
-                        self.slots[dev][func].as_ref().unwrap().dev.lock().unwrap().config().read(reg)
-                    }
+                    Some((dev, func, reg)) => self.slots[dev][func].as_ref().unwrap().lock().unwrap().config().read(reg),
                     None => 0xffff_ffff,
                 };
                 for (i, b) in data.iter_mut().enumerate() {
@@ -345,16 +341,10 @@ impl BusDevice for PciRoot {
             _ => {
                 let off = (offset - 4) as usize;
                 let Some((dev, func, reg)) = self.target() else { return };
-                let changed = {
-                    let f = self.slots[dev][func].as_ref().unwrap();
-                    let mut d = f.dev.lock().unwrap();
-                    let changed = d.config_mut().write(reg, off, data);
-                    d.config_written(reg);
-                    changed
-                };
-                if let Some(bar) = changed {
-                    self.remap(dev, func, bar);
-                }
+                let mut d = self.slots[dev][func].as_ref().unwrap().lock().unwrap();
+                // BAR moves need nothing more: the decoder reads BARs live.
+                let _ = d.config_mut().write(reg, off, data);
+                d.config_written(reg);
             }
         }
     }
@@ -407,7 +397,7 @@ mod tests {
     fn root() -> (PciRoot, Bus, Arc<VmControl>) {
         let mmio = Bus::new();
         let control = Arc::new(VmControl::new().unwrap());
-        (PciRoot::new(mmio.clone(), 8, WIN, control.clone()), mmio, control)
+        (PciRoot::new(mmio.clone(), 8, WIN, control.clone()).unwrap(), mmio, control)
     }
 
     #[test]
@@ -455,15 +445,47 @@ mod tests {
         // Sizing probe.
         cfg_write(&mut r, 1, 4, 0xffff_ffff);
         assert_eq!(cfg_read(&mut r, 1, 4), !(0x4000 - 1) & !0xf);
-        assert!(!mmio.read(base, &mut b), "unmapped while sizing");
+        mmio.read(base, &mut b);
+        assert_eq!(b[0], 0xff, "nothing decodes there while sizing");
 
         // Move it.
         let new = WIN.0 + 0x10_0000;
         cfg_write(&mut r, 1, 4, new as u32);
         assert_eq!(cfg_read(&mut r, 1, 4) as u64, new);
-        assert!(!mmio.read(base, &mut b));
+        mmio.read(base, &mut b);
+        assert_eq!(b[0], 0xff);
         assert!(mmio.write(new + 8, &[7]));
         assert_eq!(d.lock().unwrap().last_write, Some((0, 8, vec![7])));
+    }
+
+    /// What OVMF did on Tony's machine: move device B onto device A's
+    /// address first, then move A away. Both must end up reachable.
+    #[test]
+    fn transient_bar_overlap_resolves() {
+        let (mut r, mmio, _) = root();
+        let a = dummy();
+        let b = dummy();
+        r.add(3, a.clone()).unwrap();
+        r.add(4, b.clone()).unwrap();
+        let a_base = cfg_read(&mut r, 3, 4) as u64;
+        cfg_write(&mut r, 4, 4, a_base as u32); // B onto A
+        let elsewhere = WIN.0 + 0x20_0000;
+        cfg_write(&mut r, 3, 4, elsewhere as u32); // A away
+        mmio.write(a_base + 1, &[0xbb]);
+        mmio.write(elsewhere + 1, &[0xaa]);
+        assert_eq!(b.lock().unwrap().last_write, Some((0, 1, vec![0xbb])));
+        assert_eq!(a.lock().unwrap().last_write, Some((0, 1, vec![0xaa])));
+    }
+
+    #[test]
+    fn memory_decode_can_be_disabled() {
+        let (mut r, mmio, _) = root();
+        let d = dummy();
+        r.add(3, d.clone()).unwrap();
+        let base = cfg_read(&mut r, 3, 4) as u64;
+        cfg_write(&mut r, 3, 1, 0); // command: memory off
+        mmio.write(base, &[1]);
+        assert_eq!(d.lock().unwrap().last_write, None);
     }
 
     #[test]
