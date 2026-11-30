@@ -172,6 +172,38 @@ impl BusDevice for TpmCrb {
     }
 }
 
+/// A swtpm left over from a VMM that didn't shut down cleanly still holds
+/// the state folder's lock: stop it, if it really is swtpm for this folder.
+fn stop_stale(pid_file: &Path, state_dir: &Path) {
+    let Some(pid) = std::fs::read_to_string(pid_file).ok().and_then(|p| p.trim().parse::<i32>().ok()) else {
+        return;
+    };
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let cmdline = String::from_utf8_lossy(&cmdline);
+    if !cmdline.starts_with("swtpm") || !cmdline.contains(&*state_dir.to_string_lossy()) {
+        return;
+    }
+    log::warn!("TPM: stopping a leftover swtpm (pid {pid})");
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    // Gone, or a zombie waiting for its parent to notice.
+    let alive = || {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| s.rsplit(')').next().is_some_and(|rest| !rest.trim_start().starts_with('Z')))
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while alive() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if alive() {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// swtpm running as our child, talking raw TPM 2.0 commands over a Unix socket.
 pub struct Swtpm {
     child: Child,
@@ -193,6 +225,9 @@ impl Swtpm {
         let ctrl = run.join(format!("gw-tpm-{pid}.ctrl"));
         let _ = std::fs::remove_file(&socket);
         let _ = std::fs::remove_file(&ctrl);
+        let pid_file = state_dir.join("swtpm.pid");
+        stop_stale(&pid_file, state_dir);
+        let log_file = state_dir.join("swtpm.log");
         let mut cmd = Command::new("swtpm");
         cmd.arg("socket")
             .arg("--tpm2")
@@ -206,14 +241,22 @@ impl Swtpm {
             // TPM_RC_INITIALIZE, which firmware accepts.
             .arg("--flags")
             .arg("not-need-init,startup-clear")
+            .arg("--pid")
+            .arg(format!("file={}", pid_file.display()))
             .arg("--log")
-            .arg(format!("level=1,file={}", state_dir.join("swtpm.log").display()))
+            .arg(format!("level=1,file={}", log_file.display()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         // If the VMM dies, however it dies, take swtpm with it.
         unsafe {
             cmd.pre_exec(|| {
+                // The VMM blocks SIGTERM and friends (it handles them on one
+                // thread); children inherit the mask, which would leave
+                // swtpm deaf to both signals below. Unblock everything.
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::pthread_sigmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                 Ok(())
             });
@@ -235,9 +278,14 @@ impl Swtpm {
                         if let Some(mut s) = child.stderr.take() {
                             let _ = s.read_to_string(&mut err);
                         }
+                        // swtpm reports most problems in its log file.
+                        let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
+                        let tail: Vec<&str> = logged.lines().rev().take(4).collect();
+                        let tail: Vec<&str> = tail.into_iter().rev().collect();
                         return Err(std::io::Error::other(format!(
-                            "swtpm exited ({status}): {}",
-                            err.trim()
+                            "swtpm exited ({status}): {} {}",
+                            err.trim(),
+                            tail.join(" | ")
                         )));
                     }
                     if Instant::now() > deadline {
@@ -357,6 +405,31 @@ mod tests {
         assert_eq!(u32::from_be_bytes(resp[6..10].try_into().unwrap()), TPM_RC_FAILURE);
     }
 
+    /// The VMM spawns swtpm with SIGTERM blocked; it must still stop.
+    #[test]
+    fn swtpm_stops_even_when_parent_blocks_sigterm() {
+        if Command::new("swtpm").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = std::thread::spawn({
+            let d = dir.path().to_path_buf();
+            move || unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                let s = Swtpm::spawn(&d).unwrap();
+                let pid = s.child.id();
+                drop(s);
+                pid
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(!Path::new(&format!("/proc/{s}")).exists(), "swtpm still running");
+    }
+
     /// Against a real swtpm, when the host has one.
     #[test]
     fn real_swtpm_get_random() {
@@ -372,6 +445,9 @@ mod tests {
         // Firmware's TPM2_Startup(CLEAR) gets TPM_RC_INITIALIZE, which it accepts.
         let r = s.execute(&[0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x44, 0, 0]);
         assert_eq!(&r[6..10], &[0, 0, 1, 0]);
+        // A leftover swtpm (its VMM killed without cleanup) is stopped.
+        std::mem::forget(s);
+        let s = Swtpm::spawn(dir.path()).unwrap();
         // Restarting on the same state works (the lock is released).
         drop(s);
         let mut s = Swtpm::spawn(dir.path()).unwrap();
