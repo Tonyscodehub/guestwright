@@ -67,6 +67,18 @@ pub fn new_console() -> vt100::Parser {
     )
 }
 
+/// Each VM's log is also kept in its folder, so it can be shared.
+pub const LOG_FILE: &str = "vm.log";
+
+/// Open the VM's log file for appending, starting afresh past 5 MB (the
+/// previous one is kept as vm.log.1).
+fn open_log_file(path: &Path) -> Option<std::fs::File> {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 5 << 20) {
+        let _ = std::fs::rename(path, path.with_extension("log.1"));
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+}
+
 fn push_log(log: &Mutex<Vec<String>>, line: String) {
     let mut l = log.lock().unwrap();
     l.push(line);
@@ -86,7 +98,8 @@ impl VmProcess {
         on_output: impl Fn() + Send + Sync + Clone + 'static,
     ) -> std::io::Result<Self> {
         let (shm, sock) = runtime_paths(id);
-        let mut p = Self::spawn_command(
+        let log_file = open_log_file(&vm_dir.join(LOG_FILE));
+        let mut p = Self::spawn_logged(
             Command::new(binary)
                 .arg("run")
                 .arg("--vm")
@@ -95,16 +108,29 @@ impl VmProcess {
                 .env("GUESTWRIGHT_CONTROL", &sock),
             console,
             log,
+            log_file,
             on_output,
         )?;
         p.runtime_files = vec![shm, sock];
         Ok(p)
     }
 
+    #[cfg(test)]
     pub fn spawn_command(
         cmd: &mut Command,
         console: Arc<Mutex<vt100::Parser>>,
         log: Arc<Mutex<Vec<String>>>,
+        on_output: impl Fn() + Send + Sync + Clone + 'static,
+    ) -> std::io::Result<Self> {
+        Self::spawn_logged(cmd, console, log, None, on_output)
+    }
+
+    /// As `spawn_command`, also appending the log to `log_file`.
+    fn spawn_logged(
+        cmd: &mut Command,
+        console: Arc<Mutex<vt100::Parser>>,
+        log: Arc<Mutex<Vec<String>>>,
+        mut log_file: Option<std::fs::File>,
         on_output: impl Fn() + Send + Sync + Clone + 'static,
     ) -> std::io::Result<Self> {
         let mut child = cmd
@@ -114,7 +140,11 @@ impl VmProcess {
             .stderr(Stdio::piped())
             .spawn()?;
 
-        push_log(&log, format!("started (pid {})", child.id()));
+        let started = format!("started (pid {})", child.id());
+        if let Some(f) = log_file.as_mut() {
+            let _ = writeln!(f, "---- {started} ----");
+        }
+        push_log(&log, started);
 
         let mut stdout = child.stdout.take().expect("piped");
         let con = console.clone();
@@ -136,6 +166,9 @@ impl VmProcess {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 let line = line.trim_matches(['\r', '\n']).to_string();
                 if !line.is_empty() {
+                    if let Some(f) = log_file.as_mut() {
+                        let _ = writeln!(f, "{line}");
+                    }
                     push_log(&lg, line);
                     on_output();
                 }

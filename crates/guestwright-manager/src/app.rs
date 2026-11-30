@@ -651,14 +651,27 @@ impl App {
     }
 
     fn log_view(&mut self, ui: &mut egui::Ui, id: &str) {
+        let file = self.entry(id).map(|e| e.dir.join(crate::process::LOG_FILE));
         let io = self.io(id);
         let log = io.log.lock().unwrap();
+        ui.horizontal(|ui| {
+            if ui.button("📋 Copy log").on_hover_text("Copy the whole log to the clipboard").clicked() {
+                ui.ctx().copy_text(log.join("\n"));
+            }
+            if let Some(f) = &file {
+                if ui.button("📂 Open log file").on_hover_text(f.display().to_string()).clicked() {
+                    let _ = std::process::Command::new("xdg-open").arg(f).spawn();
+                }
+                ui.label(RichText::new(f.display().to_string()).weak().size(11.0));
+            }
+        });
+        ui.separator();
         egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
             if log.is_empty() {
                 ui.label(RichText::new("Nothing logged yet. Start the VM to see VMM and firmware messages here.").weak());
             }
             for l in log.iter() {
-                ui.label(RichText::new(l).monospace().size(12.0));
+                ui.add(egui::Label::new(RichText::new(l).monospace().size(12.0)).selectable(true));
             }
         });
     }
