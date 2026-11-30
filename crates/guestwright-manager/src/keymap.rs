@@ -51,6 +51,8 @@ pub fn scancode(key: Key) -> Option<(u8, bool)> {
         Quote => n(0x28),
         Backtick => n(0x29),
         Backslash | Pipe => n(0x2b),
+        // The extra key left of Z on UK and other ISO keyboards (\ and |).
+        IntlBackslash => n(0x56),
         Z => n(0x2c),
         X => n(0x2d),
         C => n(0x2e),

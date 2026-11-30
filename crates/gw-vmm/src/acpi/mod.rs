@@ -149,7 +149,6 @@ pub fn dsdt(pci_slots: u8, window: (u64, u64), tpm: bool) -> Vec<u8> {
     let n_bbn = Name(Path("_BBN"), &zero);
     let n_crs = Name(Path("_CRS"), &crs);
     let n_prt = Name(Path("_PRT"), &prt);
-    let pci0 = Device(Path("PCI0"), vec![&n_hid, &n_adr, &n_seg, &n_uid, &n_bbn, &n_crs, &n_prt]);
 
     // COM1.
     let com_hid = EisaId("PNP0501");
@@ -195,7 +194,16 @@ pub fn dsdt(pci_slots: u8, window: (u64, u64), tpm: bool) -> Vec<u8> {
     let t_crs = Name(Path("_CRS"), &tpm_crs);
     let tpm0 = Device(Path("TPM0"), vec![&t_hid, &t_sta, &t_crs]);
 
-    let mut devices: Vec<&dyn Aml> = vec![&pci0, &com1, &rtc, &ps2k, &ps2m];
+    // The legacy devices sit behind the PIIX ISA bridge (00:01.0), inside
+    // the I/O ranges PCI0 produces. As siblings of PCI0 their ports would
+    // overlap PCI0's own window, and Windows then refuses to start the PCI
+    // bus at all (Code 12, a resource conflict) and with it every PCI device.
+    let isa_adr = Int(0x0001_0000);
+    let i_adr = Name(Path("_ADR"), &isa_adr);
+    let isa = Device(Path("ISA_"), vec![&i_adr, &com1, &rtc, &ps2k, &ps2m]);
+    let pci0 = Device(Path("PCI0"), vec![&n_hid, &n_adr, &n_seg, &n_uid, &n_bbn, &n_crs, &n_prt, &isa]);
+
+    let mut devices: Vec<&dyn Aml> = vec![&pci0];
     if tpm {
         devices.push(&tpm0);
     }

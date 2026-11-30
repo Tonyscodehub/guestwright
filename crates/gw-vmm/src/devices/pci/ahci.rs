@@ -224,6 +224,7 @@ pub struct Ahci {
 #[derive(Default)]
 struct Diag {
     seen: std::collections::HashSet<(usize, u16)>,
+    config_seen: std::collections::HashSet<u64>,
     lines: u32,
     commands: u64,
     errors: u64,
@@ -941,6 +942,14 @@ impl PciDevice for Ahci {
     }
     fn config_mut(&mut self) -> &mut ConfigSpace {
         &mut self.config
+    }
+    fn config_written(&mut self, reg: usize) {
+        // How the guest's PCI driver sets us up: command register and ABAR.
+        let (cmd, abar) = (self.config.read(1) & 0xffff, self.config.read(4 + ABAR));
+        let key = (cmd as u64) << 32 | abar as u64;
+        if reg <= 15 && self.diag.config_seen.insert(key) {
+            self.diag.event(|| format!("PCI command {cmd:#06x}, ABAR {abar:#010x}"));
+        }
     }
     fn bar_read(&mut self, bar: usize, offset: u64, data: &mut [u8]) {
         if bar != ABAR {

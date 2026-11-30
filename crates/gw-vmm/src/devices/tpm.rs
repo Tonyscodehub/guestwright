@@ -248,7 +248,7 @@ fn stop_stale(pid_file: &Path, state_dir: &Path) {
 }
 
 fn stop_pid(pid: i32) {
-    log::warn!("TPM: stopping a leftover swtpm (pid {pid})");
+    log::info!("TPM: stopping the previous swtpm (pid {pid}) first");
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
