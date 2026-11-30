@@ -57,7 +57,8 @@ const CMD_FRE: u32 = 1 << 4;
 const CMD_FR: u32 = 1 << 14;
 const CMD_CR: u32 = 1 << 15;
 const CMD_ATAPI: u32 = 1 << 24;
-const CMD_WRITABLE: u32 = CMD_ST | CMD_FRE | CMD_ATAPI | (1 << 25) | (1 << 26) | (1 << 27) | (0xf << 28);
+// ICC (31:28) isn't kept: it reads 0, meaning "the interface power change is done".
+const CMD_WRITABLE: u32 = CMD_ST | CMD_FRE | CMD_ATAPI | (1 << 25) | (1 << 26) | (1 << 27);
 
 const IS_DHRS: u32 = 1 << 0;
 const IS_PSS: u32 = 1 << 1;
@@ -215,6 +216,42 @@ pub struct Ahci {
     drives: Vec<Drive>,
     last_report: Instant,
     reported: (u64, u64),
+    diag: Diag,
+}
+
+/// Counters and first-sight logging, for working out where a guest's driver
+/// gives up.
+#[derive(Default)]
+struct Diag {
+    seen: std::collections::HashSet<(usize, u16)>,
+    lines: u32,
+    commands: u64,
+    errors: u64,
+    irqs: u64,
+    last: (u64, u64, u64),
+}
+
+impl Diag {
+    const MAX_LINES: u32 = 300;
+
+    fn event(&mut self, msg: impl FnOnce() -> String) {
+        if self.lines < Self::MAX_LINES {
+            self.lines += 1;
+            log::info!("SATA: {}", msg());
+        }
+    }
+
+    /// Log the first time each port sees each command and outcome.
+    fn command(&mut self, port: usize, code: u16, what: &str, ok: bool) {
+        self.commands += 1;
+        if !ok {
+            self.errors += 1;
+        }
+        let key = (port, code | if ok { 0 } else { 0x8000 });
+        if self.seen.insert(key) {
+            self.event(|| format!("port {port}: {what} {:#04x} {}", code & 0xff, if ok { "ok" } else { "FAILED" }));
+        }
+    }
 }
 
 impl Ahci {
@@ -225,8 +262,6 @@ impl Ahci {
         config.add_mem_bar(ABAR, ABAR_SIZE);
         // PCI power management, D0 only.
         config.add_capability(&[0x01, 0, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        // SATA capability: register block in BAR, not index/data pair.
-        config.add_capability(&[0x12, 0, 0x10, 0x00, 0x48, 0x00, 0x00, 0x00]);
         let mut s = Self {
             config,
             mem,
@@ -237,6 +272,7 @@ impl Ahci {
             drives,
             last_report: Instant::now(),
             reported: (0, 0),
+            diag: Diag::default(),
         };
         s.reset();
         s
@@ -248,6 +284,7 @@ impl Ahci {
     }
 
     fn reset(&mut self) {
+        self.diag.event(|| "controller reset".into());
         self.ghc = GHC_AE;
         self.is = 0;
         for i in 0..self.ports.len() {
@@ -292,11 +329,13 @@ impl Ahci {
             }
         }
         if self.interrupt_pending() {
+            self.diag.irqs += 1;
             self.line.raise();
         }
     }
 
     fn read_reg(&mut self, off: u64) -> u32 {
+        self.report();
         if off < 0x100 {
             let n = self.ports.len() as u32;
             return match off {
@@ -354,6 +393,10 @@ impl Ahci {
                         self.reset();
                         return;
                     }
+                    if (self.ghc ^ v) & GHC_IE != 0 {
+                        let on = v & GHC_IE != 0;
+                        self.diag.event(|| format!("interrupts {}", if on { "enabled" } else { "disabled" }));
+                    }
                     self.ghc = GHC_AE | (v & GHC_IE);
                     self.update_irq();
                 }
@@ -385,6 +428,13 @@ impl Ahci {
             }
             P_CMD => {
                 let old = p.cmd;
+                if (old ^ v) & (CMD_ST | CMD_FRE) != 0 {
+                    let v2 = v;
+                    self.diag.event(|| {
+                        format!("port {i}: {}{}", if v2 & CMD_ST != 0 { "started" } else { "stopped" }, if v2 & CMD_FRE != 0 { ", FIS receive on" } else { "" })
+                    });
+                }
+                let p = &mut self.ports[i];
                 p.cmd = (old & !CMD_WRITABLE) | (v & CMD_WRITABLE);
                 if v & CMD_CLO != 0 {
                     p.tfd &= !0x88; // clear BSY and DRQ
@@ -400,6 +450,7 @@ impl Ahci {
                 let was_reset = p.sctl & 0xf == 1;
                 p.sctl = v & 0xfff;
                 if was_reset && v & 0xf != 1 {
+                    self.diag.event(|| format!("port {i}: link reset (COMRESET)"));
                     self.reset_port(i);
                 }
             }
@@ -454,6 +505,11 @@ impl Ahci {
         let acmd: [u8; 16] = table[0x40..0x50].try_into().unwrap();
         let outcome = self.execute(i, cfis.try_into().unwrap(), &acmd, &prdt);
         let ok = matches!(outcome, Outcome::Ok { .. });
+        if cfis[2] == 0xa0 {
+            self.diag.command(i, 0x100 | acmd[0] as u16, "SCSI", ok);
+        } else {
+            self.diag.command(i, cfis[2] as u16, "ATA", ok);
+        }
         self.complete(i, hdr_addr, outcome);
         self.report();
         ok.then_some(())
@@ -853,17 +909,24 @@ impl Ahci {
             return;
         }
         let totals = self.drives.iter().fold((0, 0), |a, d| (a.0 + d.read_bytes, a.1 + d.written_bytes));
-        if totals == self.reported {
+        let counts = (self.diag.commands, self.diag.errors, self.diag.irqs);
+        if totals == self.reported && counts == self.diag.last {
             return;
         }
         self.last_report = Instant::now();
         self.reported = totals;
-        for d in &self.drives {
+        self.diag.last = counts;
+        log::info!(
+            "health: SATA – {} commands, {} failed, {} interrupts; GHC {:#x} IS {:#x}",
+            counts.0, counts.1, counts.2, self.ghc, self.is
+        );
+        for (i, (d, p)) in self.drives.iter().zip(&self.ports).enumerate() {
             log::info!(
-                "health: SATA {} – {:.1} MB read, {:.1} MB written so far",
+                "health: SATA port {i} {} – {:.1} MB read, {:.1} MB written; CMD {:#x} IS {:#x} IE {:#x} CI {:#x} TFD {:#x}",
                 d.name,
                 d.read_bytes as f64 / 1e6,
-                d.written_bytes as f64 / 1e6
+                d.written_bytes as f64 / 1e6,
+                p.cmd, p.is, p.ie, p.ci, p.tfd
             );
         }
     }
