@@ -11,6 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use eframe::egui::{self, Color32, ColorImage, Event, EventFilter, Modifiers, PointerButton, RichText, Sense, TextureOptions};
 use gw_core::display::{control, Mode, FB_SIZE, FILE_SIZE};
@@ -90,6 +91,8 @@ pub struct DisplayView {
     residue: (f32, f32),
     /// Size of the screen area last frame, to spot the window being resized.
     last_size: egui::Vec2,
+    /// GUESTWRIGHT_DEBUG_INPUT=1: a line a second on what input arrives.
+    trace: Option<(Instant, u32, u32, f32)>,
     typer: Typer,
 }
 
@@ -140,6 +143,7 @@ impl DisplayView {
                 .unwrap_or(1.0),
             residue: (0.0, 0.0),
             last_size: egui::Vec2::ZERO,
+            trace: std::env::var_os("GUESTWRIGHT_DEBUG_INPUT").map(|_| (Instant::now(), 0, 0, 0.0)),
             typer: Typer {
                 open: false,
                 text: String::new(),
@@ -407,6 +411,33 @@ impl DisplayView {
             // Keep both windows drawing so input is handled straight away.
             ctx.request_repaint_of(ctx.parent_viewport_id());
             ctx.request_repaint();
+        }
+
+        if let Some((since, frames, moves, dist)) = &mut self.trace {
+            *frames += 1;
+            for e in &events {
+                if let Event::MouseMoved(d) = e {
+                    *moves += 1;
+                    *dist += d.length();
+                }
+            }
+            if since.elapsed().as_secs() >= 1 {
+                eprintln!(
+                    "input: captured={} focused={} frames={} raw-moves={} distance={:.0} ctrl={} alt={} shift={}",
+                    self.captured,
+                    ctx.input(|i| i.focused),
+                    frames,
+                    moves,
+                    dist,
+                    mods.ctrl,
+                    mods.alt,
+                    mods.shift
+                );
+                *since = Instant::now();
+                *frames = 0;
+                *moves = 0;
+                *dist = 0.0;
+            }
         }
 
         // Ctrl+Alt on their own release the mouse.
