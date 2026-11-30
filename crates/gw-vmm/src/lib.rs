@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use vmm_sys_util::eventfd::EventFd;
 
-pub use vm::{DiskConfig, ExitReason, Vm, VmConfig};
+pub use vm::{DiskConfig, ExitReason, Firmware, Vm, VmConfig};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

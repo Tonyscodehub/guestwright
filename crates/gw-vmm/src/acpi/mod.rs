@@ -119,7 +119,7 @@ pub fn madt(num_cpus: u8) -> Vec<u8> {
 }
 
 /// The DSDT: PCI host bridge, legacy devices, and the S5 sleep state.
-pub fn dsdt(pci_slots: u8) -> Vec<u8> {
+pub fn dsdt(pci_slots: u8, window: (u64, u64)) -> Vec<u8> {
     // PCI host bridge.
     let hid = EisaId("PNP0A03");
     let zero = Int(0);
@@ -128,7 +128,7 @@ pub fn dsdt(pci_slots: u8) -> Vec<u8> {
         Resource::Io { base: PCI_CONFIG_PORT, len: 8 },
         Resource::IoRange { min: 0x0000, max: 0x0cf7 },
         Resource::IoRange { min: 0x0d00, max: 0xffff },
-        Resource::MemRange32 { min: PCI_MMIO_START as u32, max: (PCI_MMIO_END - 1) as u32 },
+        Resource::MemRange32 { min: window.0 as u32, max: (window.1 - 1) as u32 },
     ]);
     // _PRT: INTA# of each slot goes straight to an IOAPIC pin.
     let prt = OwnedPackage(
@@ -202,33 +202,182 @@ fn align(v: usize, a: usize) -> usize {
     v.div_ceil(a) * a
 }
 
-/// Lay every table out from `base`; returns the bytes to copy there.
-/// The RSDP comes first, so its address is `base`.
-pub fn build(base: u64, num_cpus: u8, pci_slots: u8) -> Vec<u8> {
-    let mut blob = vec![0u8; 64]; // room for the RSDP (36 bytes)
-    let place = |blob: &mut Vec<u8>, t: Vec<u8>, a: usize| -> u64 {
-        let off = align(blob.len(), a);
-        blob.resize(off, 0);
-        blob.extend_from_slice(&t);
-        base + off as u64
-    };
-    let facs = place(&mut blob, facs(), 64);
-    let dsdt = place(&mut blob, dsdt(pci_slots), 16);
-    let fadt = place(&mut blob, fadt(dsdt, facs), 16);
-    let madt = place(&mut blob, madt(num_cpus), 16);
-    let xsdt = place(&mut blob, xsdt(&[fadt, madt]), 16);
-    let r = rsdp(xsdt);
-    blob[..r.len()].copy_from_slice(&r);
-    blob
+/// The two fw_cfg files QEMU-style firmware expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blob {
+    Rsdp,
+    Tables,
 }
 
-/// Write the tables into guest memory; returns the RSDP address.
-pub fn write<M: GuestMemory>(mem: &M, num_cpus: u8, pci_slots: u8) -> Result<u64> {
-    let blob = build(ACPI_START, num_cpus, pci_slots);
-    if blob.len() as u64 > ACPI_MAX_SIZE {
+impl Blob {
+    pub fn fw_cfg_name(self) -> &'static str {
+        match self {
+            Blob::Rsdp => "etc/acpi/rsdp",
+            Blob::Tables => "etc/acpi/tables",
+        }
+    }
+}
+
+/// A pointer field (in `blob` at `offset`, `size` bytes) holding an offset
+/// into the tables blob, to be turned into an address once it's placed.
+#[derive(Debug, Clone, Copy)]
+pub struct Pointer {
+    pub blob: Blob,
+    pub offset: usize,
+    pub size: u8,
+}
+
+/// Checksum byte at `result` covering `start..start+len` of `blob`.
+#[derive(Debug, Clone, Copy)]
+pub struct Checksum {
+    pub blob: Blob,
+    pub result: usize,
+    pub start: usize,
+    pub len: usize,
+}
+
+/// Position-independent ACPI tables: what QEMU's "table-loader" protocol
+/// hands to firmware, and what we relocate ourselves for direct boot.
+pub struct Blobs {
+    pub rsdp: Vec<u8>,
+    pub tables: Vec<u8>,
+    pub pointers: Vec<Pointer>,
+    pub checksums: Vec<Checksum>,
+}
+
+pub fn build_blobs(num_cpus: u8, pci_slots: u8, window: (u64, u64)) -> Blobs {
+    let mut tables: Vec<u8> = vec![];
+    let mut pointers = vec![];
+    let mut checksums = vec![];
+
+    // Place a table; zero its checksum and record it for the loader.
+    let mut place = |tables: &mut Vec<u8>, mut t: Vec<u8>, a: usize, checksummed: bool| -> usize {
+        let off = align(tables.len(), a);
+        tables.resize(off, 0);
+        if checksummed {
+            t[9] = 0;
+            checksums.push(Checksum { blob: Blob::Tables, result: off + 9, start: off, len: t.len() });
+        }
+        tables.extend_from_slice(&t);
+        off
+    };
+
+    let facs = place(&mut tables, facs(), 64, false);
+    let dsdt = place(&mut tables, dsdt(pci_slots, window), 16, true);
+    let fadt = place(&mut tables, fadt(dsdt as u64, facs as u64), 16, true);
+    for (field, size) in [(36, 4), (40, 4), (132, 8), (140, 8)] {
+        pointers.push(Pointer { blob: Blob::Tables, offset: fadt + field, size });
+    }
+    let madt = place(&mut tables, madt(num_cpus), 16, true);
+    let xsdt = place(&mut tables, xsdt(&[fadt as u64, madt as u64]), 16, true);
+    for i in 0..2 {
+        pointers.push(Pointer { blob: Blob::Tables, offset: xsdt + 36 + 8 * i, size: 8 });
+    }
+
+    let mut rsdp = rsdp(xsdt as u64);
+    rsdp[8] = 0;
+    rsdp[32] = 0;
+    pointers.push(Pointer { blob: Blob::Rsdp, offset: 24, size: 8 });
+    // Order matters: the extended checksum covers the first one.
+    checksums.push(Checksum { blob: Blob::Rsdp, result: 8, start: 0, len: 20 });
+    checksums.push(Checksum { blob: Blob::Rsdp, result: 32, start: 0, len: 36 });
+
+    // FADT's checksum must be computed after its pointers are patched, which
+    // the loader does anyway: all ADD_POINTERs run before ADD_CHECKSUMs.
+    Blobs { rsdp, tables, pointers, checksums }
+}
+
+impl Blobs {
+    /// Do what the firmware's loader would: patch pointers for the given
+    /// placement, then fill in checksums. Returns (rsdp, tables).
+    pub fn relocate(&self, tables_base: u64) -> (Vec<u8>, Vec<u8>) {
+        let mut rsdp = self.rsdp.clone();
+        let mut tables = self.tables.clone();
+        for p in &self.pointers {
+            let buf = match p.blob {
+                Blob::Rsdp => &mut rsdp,
+                Blob::Tables => &mut tables,
+            };
+            let n = p.size as usize;
+            let mut v = [0u8; 8];
+            v[..n].copy_from_slice(&buf[p.offset..p.offset + n]);
+            let patched = u64::from_le_bytes(v) + tables_base;
+            buf[p.offset..p.offset + n].copy_from_slice(&patched.to_le_bytes()[..n]);
+        }
+        for c in &self.checksums {
+            let buf = match c.blob {
+                Blob::Rsdp => &mut rsdp,
+                Blob::Tables => &mut tables,
+            };
+            buf[c.result] = 0;
+            buf[c.result] = checksum(&buf[c.start..c.start + c.len]);
+        }
+        (rsdp, tables)
+    }
+
+    /// QEMU table-loader commands (128 bytes each) for these blobs.
+    pub fn loader_commands(&self) -> Vec<u8> {
+        fn name(out: &mut Vec<u8>, b: Blob) {
+            let mut n = [0u8; 56];
+            n[..b.fw_cfg_name().len()].copy_from_slice(b.fw_cfg_name().as_bytes());
+            out.extend_from_slice(&n);
+        }
+        let mut out = vec![];
+        let mut entry = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut e = vec![];
+            f(&mut e);
+            e.resize(128, 0);
+            out.extend(e);
+        };
+        const ALLOCATE: u32 = 1;
+        const ADD_POINTER: u32 = 2;
+        const ADD_CHECKSUM: u32 = 3;
+        const ZONE_HIGH: u8 = 1;
+        const ZONE_FSEG: u8 = 2;
+        entry(&|e| {
+            e.extend_from_slice(&ALLOCATE.to_le_bytes());
+            name(e, Blob::Rsdp);
+            e.extend_from_slice(&16u32.to_le_bytes());
+            e.push(ZONE_FSEG);
+        });
+        entry(&|e| {
+            e.extend_from_slice(&ALLOCATE.to_le_bytes());
+            name(e, Blob::Tables);
+            e.extend_from_slice(&64u32.to_le_bytes());
+            e.push(ZONE_HIGH);
+        });
+        for p in &self.pointers {
+            entry(&|e| {
+                e.extend_from_slice(&ADD_POINTER.to_le_bytes());
+                name(e, p.blob);
+                name(e, Blob::Tables);
+                e.extend_from_slice(&(p.offset as u32).to_le_bytes());
+                e.push(p.size);
+            });
+        }
+        for c in &self.checksums {
+            entry(&|e| {
+                e.extend_from_slice(&ADD_CHECKSUM.to_le_bytes());
+                name(e, c.blob);
+                e.extend_from_slice(&(c.result as u32).to_le_bytes());
+                e.extend_from_slice(&(c.start as u32).to_le_bytes());
+                e.extend_from_slice(&(c.len as u32).to_le_bytes());
+            });
+        }
+        out
+    }
+}
+
+/// Direct boot: write the tables into guest memory ourselves (RSDP at
+/// `ACPI_START`, the rest after it). Returns the RSDP address.
+pub fn write<M: GuestMemory>(mem: &M, blobs: &Blobs) -> Result<u64> {
+    let tables_base = ACPI_START + 64;
+    let (rsdp, tables) = blobs.relocate(tables_base);
+    if 64 + tables.len() as u64 > ACPI_MAX_SIZE {
         return Err(Error::Setup("ACPI tables too large"));
     }
-    mem.write_slice(&blob, GuestAddress(ACPI_START))
+    mem.write_slice(&rsdp, GuestAddress(ACPI_START))
+        .and_then(|_| mem.write_slice(&tables, GuestAddress(tables_base)))
         .map_err(|_| Error::Setup("writing ACPI tables"))?;
     Ok(ACPI_START)
 }
@@ -243,10 +392,28 @@ mod tests {
 
     /// Walk the tables the way a guest would: RSDP → XSDT → FADT → DSDT/FACS,
     /// and XSDT → MADT, checking every signature, length and checksum.
+    const WIN: (u64, u64) = (0x8000_0000, 0xfec0_0000);
+
+    /// Lay the relocated blobs out as they'd be in memory: RSDP at `base`,
+    /// tables at `base + 64`.
+    fn laid_out(base: u64) -> Vec<u8> {
+        let (rsdp, tables) = build_blobs(4, 8, WIN).relocate(base + 64);
+        let mut blob = vec![0u8; 64];
+        blob[..36].copy_from_slice(&rsdp);
+        blob.extend(tables);
+        blob
+    }
+
     #[test]
     fn tables_are_reachable_and_checksummed() {
-        let base = ACPI_START;
-        let blob = build(base, 4, 8);
+        // Try two placements: what direct boot uses, and an arbitrary high one
+        // as firmware might pick.
+        for base in [ACPI_START, 0x7ff0_0000] {
+            walk_from(base, &laid_out(base));
+        }
+    }
+
+    fn walk_from(base: u64, blob: &[u8]) {
         let at = |addr: u64| &blob[(addr - base) as usize..];
 
         let rsdp = &blob[..36];
@@ -287,6 +454,35 @@ mod tests {
         assert!(has(b"PCI0") && has(b"_PRT") && has(b"COM1") && has(b"_S5_"));
 
         assert!((blob.len() as u64) < ACPI_MAX_SIZE);
+    }
+
+    #[test]
+    fn loader_commands_are_well_formed() {
+        let b = build_blobs(2, 8, WIN);
+        let cmds = b.loader_commands();
+        assert_eq!(cmds.len() % 128, 0);
+        let n = cmds.len() / 128;
+        assert_eq!(n, 2 + b.pointers.len() + b.checksums.len());
+        let ty = |i: usize| u32::from_le_bytes(cmds[i * 128..i * 128 + 4].try_into().unwrap());
+        assert_eq!((ty(0), ty(1)), (1, 1), "allocations first");
+        assert!((2..2 + b.pointers.len()).all(|i| ty(i) == 2), "then pointers");
+        assert!((2 + b.pointers.len()..n).all(|i| ty(i) == 3), "then checksums");
+        assert_eq!(&cmds[4..4 + 13], b"etc/acpi/rsdp");
+        assert_eq!(cmds[4 + 56 + 4], 2, "RSDP in the F segment");
+        // Checksum bytes are zero in the blobs handed to firmware.
+        assert_eq!(b.rsdp[8], 0);
+        for c in &b.checksums {
+            if c.blob == Blob::Tables {
+                assert_eq!(b.tables[c.result], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn dsdt_window_follows_argument() {
+        let d = dsdt(8, (0xa000_0000, 0xfec0_0000));
+        let needle = 0xa000_0000u32.to_le_bytes();
+        assert!(d.windows(4).any(|w| w == needle));
     }
 
     /// A tiny AML walker for the subset we emit. Parsing the whole DSDT and
@@ -382,7 +578,7 @@ mod tests {
 
     #[test]
     fn dsdt_parses_cleanly() {
-        let d = dsdt(PCI_SLOTS);
+        let d = dsdt(PCI_SLOTS, WIN);
         let mut seen = vec![];
         walk_terms(&d[36..], 0, &mut seen);
         for n in ["_SB_", "PCI0", "_HID", "_CRS", "_PRT", "COM1", "RTC_", "_S5_"] {
@@ -404,7 +600,7 @@ mod tests {
 
     #[test]
     fn prt_has_one_entry_per_slot() {
-        let d = dsdt(8);
+        let d = dsdt(8, WIN);
         // Each _PRT entry starts with a DWord address 0xSSSSFFFF.
         let count = (1..8u32)
             .filter(|s| {

@@ -69,9 +69,11 @@ One broker on the host. Every participant (the host desktop and each guest) is a
 | Phase | Outcome | Status |
 |---|---|---|
 | 0 | Boot a Linux kernel to a serial console | **Done – boots Ubuntu's kernel to its initramfs, 2 vCPUs** |
-| 1 | PCI bus, ACPI tables (power-off, reset, power button, PM timer), virtio-pci block | **Built and unit-tested; awaiting boot test** |
+| 1 | PCI bus, ACPI tables (power-off, reset, power button, PM timer), virtio-pci block | **Done – tested on Ubuntu's kernel** |
+| 2a | i440FX/PIIX machine identity, fw_cfg (CPUs, E820, ACPI table-loader), OVMF boot from ROM, ISO as a CD | **Built; awaiting boot test** |
+| 2b | Display (bochs-display + framebuffer in the Manager), PS/2 keyboard and mouse | Next |
+| 2c | NVMe, persistent UEFI variables, TPM 2.0 | |
 | 1b | ioeventfd worker threads, MSI-X, virtio-net, vsock | Next |
-| 2 | UEFI (OVMF), NVMe, display window, PS/2/xHCI input, TPM 2.0, Secure Boot: install Windows | |
 | 3 | Guestwright Tools for Windows: agent service, installer with virtio drivers | |
 | 4 | Seamless windows on Wayland, X11 fallback | Protocol and window model done |
 | 5 | Clipboard broker wired to Wayland and Windows | Broker and format mapping done |

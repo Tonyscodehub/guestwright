@@ -41,9 +41,18 @@ pub const HIGH_RAM_START: u64 = MMIO_HOLE_END;
 pub const ACPI_START: u64 = 0xe0000;
 pub const ACPI_MAX_SIZE: u64 = 0x20000;
 
-/// 32-bit PCI memory window, inside the MMIO hole, below the IOAPIC.
-pub const PCI_MMIO_START: u64 = MMIO_HOLE_START;
-pub const PCI_MMIO_END: u64 = 0xfe00_0000;
+/// Top of the 32-bit PCI memory window (exclusive): the IOAPIC, LAPIC,
+/// TPM and firmware flash live above it.
+pub const PCI_MMIO_END: u64 = IOAPIC_START;
+
+/// The 32-bit PCI memory window for a guest with `mem_bytes` of RAM: from
+/// the end of low RAM (at least 2 GiB, as OVMF assumes on i440FX) up to the
+/// IOAPIC.
+pub fn pci_window(mem_bytes: u64) -> (u64, u64) {
+    let low_end = mem_bytes.min(MMIO_HOLE_START);
+    let start = low_end.max(0x8000_0000).next_multiple_of(0x1000_0000);
+    (start, PCI_MMIO_END)
+}
 
 /// PCI configuration mechanism #1 (CONFIG_ADDRESS at 0xCF8, data at 0xCFC);
 /// a byte write to 0xCF9 is the reset control register.
@@ -59,8 +68,12 @@ pub const PM_LEN: u16 = 12;
 /// The ACPI System Control Interrupt.
 pub const SCI_IRQ: u32 = 9;
 
-/// PCI slots on bus 0 (slot 0 is the host bridge).
-pub const PCI_SLOTS: u8 = 8;
+/// PCI slots on bus 0: 0 host bridge, 1 PIIX (ISA + power management),
+/// 2 display (phase 2), 3… disks and other devices.
+pub const PCI_SLOTS: u8 = 16;
+pub const PCI_SLOT_PIIX: u8 = 1;
+pub const PCI_SLOT_DISPLAY: u8 = 2;
+pub const PCI_FIRST_DEVICE_SLOT: u8 = 3;
 
 /// INTA# of PCI slot `slot` is wired straight to IOAPIC pin 16 + n.
 pub const fn pci_intx_gsi(slot: u8) -> u32 {
@@ -90,7 +103,6 @@ pub fn ram_regions(mem_bytes: u64) -> Vec<(GuestAddress, usize)> {
     }
 }
 
-const _: () = assert!(PCI_MMIO_END <= IOAPIC_START);
 const _: () = assert!(ACPI_START + ACPI_MAX_SIZE <= HIMEM_START.0);
 
 /// E820 entry types.
@@ -128,6 +140,13 @@ mod tests {
         assert_eq!(r[0].1 as u64, MMIO_HOLE_START);
         assert_eq!(r[1].0, GuestAddress(HIGH_RAM_START));
         assert_eq!(r[0].1 as u64 + r[1].1 as u64, 8 << 30);
+    }
+
+    #[test]
+    fn pci_window_follows_ram() {
+        assert_eq!(pci_window(1 << 30), (0x8000_0000, IOAPIC_START));
+        assert_eq!(pci_window(2560 << 20), (0xa000_0000, IOAPIC_START));
+        assert_eq!(pci_window(8 << 30), (0xc000_0000, IOAPIC_START));
     }
 
     #[test]

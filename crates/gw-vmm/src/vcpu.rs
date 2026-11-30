@@ -42,6 +42,15 @@ impl Vcpu {
         Ok(())
     }
 
+    /// For firmware boot: CPUID only. KVM creates vCPUs in the x86 reset
+    /// state (CS:IP = F000:FFF0, executing from the top of flash), and APs
+    /// wait for INIT/SIPI from the firmware.
+    pub fn configure_firmware(&self, supported: &kvm_bindings::CpuId, count: u8) -> Result<()> {
+        let mut c = supported.clone();
+        cpuid::patch(&mut c, self.id, count);
+        self.fd.set_cpuid2(&c).map_err(Error::Vcpu)
+    }
+
     /// Run until the VM is asked to stop or the guest shuts down.
     pub fn run(mut self) {
         while !self.control.should_exit() {

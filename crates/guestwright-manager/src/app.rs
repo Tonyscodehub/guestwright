@@ -137,6 +137,7 @@ impl App {
                 ("Not responding – Turn Off?", Color32::from_rgb(200, 30, 30))
             }
             Some(RunState::ShuttingDown { .. }) => ("Shutting down", Color32::from_rgb(196, 120, 0)),
+            Some(RunState::TurningOff) => ("Turning off", Color32::from_rgb(196, 120, 0)),
             None => ("Off", Color32::GRAY),
         }
     }
@@ -160,9 +161,11 @@ impl App {
             return;
         }
         if let Some(why) = entry.def.start_blocker() {
-            self.message = Some((format!("{} can't start yet: {why}.", entry.def.name), true));
+            self.message = Some((format!("{} can't start: {why}.", entry.def.name), true));
             return;
         }
+        // Re-resolve each time, in case it was installed or fixed meanwhile.
+        self.binary = process::vmm_binary();
         let io = self.io(id);
         if rebooting {
             io.console
@@ -179,7 +182,17 @@ impl App {
                 self.message = Some((format!("Started {}.", entry.def.name), false));
             }
             Err(e) => {
-                self.message = Some((format!("Couldn't start {}: {e} (looked for {})", entry.def.name, self.binary.display()), true));
+                let hint = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    " – it isn't executable; run install.sh, or chmod +x it"
+                } else if e.kind() == std::io::ErrorKind::NotFound {
+                    " – it's missing; run install.sh"
+                } else {
+                    ""
+                };
+                self.message = Some((
+                    format!("Couldn't start {}: {e} ({}){hint}", entry.def.name, self.binary.display()),
+                    true,
+                ));
             }
         }
     }
@@ -241,7 +254,10 @@ impl App {
             }
         }
         for (id, status) in exited {
-            let was_stopping = matches!(self.running.get(&id).map(|p| &p.state), Some(RunState::ShuttingDown { .. }));
+            let was_stopping = matches!(
+                self.running.get(&id).map(|p| &p.state),
+                Some(RunState::ShuttingDown { .. } | RunState::TurningOff)
+            );
             self.running.remove(&id);
             let name = self.entry(&id).map(|e| e.def.name.clone()).unwrap_or_default();
             if status.code() == Some(EXIT_GUEST_RESET) && !was_stopping && !self.quitting {
@@ -633,7 +649,10 @@ impl App {
         });
         if let Some(why) = def.start_blocker() {
             ui.add_space(8.0);
-            forms::note(ui, &format!("Can't start yet: {why}."));
+            forms::note(ui, &format!("Can't start: {why}."));
+        } else if let Some(limits) = def.limitations() {
+            ui.add_space(8.0);
+            forms::note(ui, limits);
         }
         if !def.notes.is_empty() {
             ui.add_space(8.0);
@@ -658,18 +677,34 @@ impl App {
             RichText::new(if live {
                 "Click the console to type. Ctrl+V pastes from the host clipboard. Scroll for history."
             } else {
-                "The VM is off; this is its last screen."
+                "Scroll to see the last session's output."
             })
             .weak()
             .small(),
         );
-        let typed = {
+        let (typed, rect) = {
             let mut parser = io.console.lock().unwrap();
             console::show(ui, &mut parser, live)
         };
         if !typed.is_empty() {
             if let Some(p) = self.running.get_mut(id) {
                 p.send(&typed);
+            }
+        }
+        if !live {
+            // Make "off" unmistakable: dim the last screen and say so over it.
+            ui.painter().rect_filled(rect, 4.0, Color32::from_black_alpha(185));
+            let card = egui::Rect::from_center_size(rect.center(), egui::vec2(300.0, 110.0));
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(card)
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
+            );
+            child.label(RichText::new("⏻").size(30.0).color(Color32::from_gray(220)));
+            child.label(RichText::new("The virtual machine is turned off").size(16.0).strong().color(Color32::WHITE));
+            child.add_space(6.0);
+            if child.button("▶ Start").clicked() {
+                self.start(id, ui.ctx());
             }
         }
     }

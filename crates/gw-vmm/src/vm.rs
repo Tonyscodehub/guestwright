@@ -13,6 +13,8 @@ use vmm_sys_util::eventfd::EventFd;
 use crate::devices::bus::{Bus, SharedDevice};
 use crate::devices::irq::{spawn_resampler, LevelIrq};
 use crate::devices::legacy::{Cmos, HostClock, I8042, IrqTrigger, SerialPort};
+use crate::devices::fw_cfg::{self, DebugCon, FwCfg};
+use crate::devices::pci::piix::{IsaBridge, PmFunction};
 use crate::devices::pci::virtio::VirtioPci;
 use crate::devices::pci::PciRoot;
 use crate::devices::pm::PowerManagement;
@@ -25,10 +27,20 @@ use crate::{acpi, Error, Result, VmControl};
 const COM1_PORT: u64 = 0x3f8;
 const COM1_IRQ: u32 = 4;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DiskConfig {
     pub path: PathBuf,
     pub read_only: bool,
+    /// An ISO image: read-only, with 2048-byte blocks so firmware can boot it.
+    pub cdrom: bool,
+}
+
+/// UEFI firmware in the OVMF split layout: read-only code plus a variable
+/// store template.
+#[derive(Debug, Clone)]
+pub struct Firmware {
+    pub code: PathBuf,
+    pub vars: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +54,8 @@ pub struct VmConfig {
     /// Appended to the generated command line.
     pub extra_cmdline: Option<String>,
     pub disks: Vec<DiskConfig>,
+    /// Boot this firmware instead of a kernel.
+    pub firmware: Option<Firmware>,
 }
 
 impl Default for VmConfig {
@@ -54,6 +68,7 @@ impl Default for VmConfig {
             cmdline: None,
             extra_cmdline: None,
             disks: vec![],
+            firmware: None,
         }
     }
 }
@@ -66,8 +81,8 @@ impl VmConfig {
         if self.mem_mib < 128 {
             return Err(Error::Setup("give the guest at least 128 MiB"));
         }
-        if self.disks.len() >= PCI_SLOTS as usize {
-            return Err(Error::Setup("too many disks (at most 7)"));
+        if self.disks.len() > (PCI_SLOTS - PCI_FIRST_DEVICE_SLOT) as usize {
+            return Err(Error::Setup("too many disks"));
         }
         Ok(())
     }
@@ -105,6 +120,75 @@ pub struct Vm {
     pm: Arc<Mutex<PowerManagement>>,
     vcpus: Vec<Vcpu>,
     threads: Vec<JoinHandle<()>>,
+    _roms: Vec<Rom>,
+}
+
+/// Host memory backing a read-only region of guest physical memory (the
+/// firmware flash). Unmapped on drop, after the VM fd is gone.
+struct Rom {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+impl Drop for Rom {
+    fn drop(&mut self) {
+        // SAFETY: ptr/len came from mmap in map_rom.
+        unsafe {
+            libc::munmap(self.ptr, self.len);
+        }
+    }
+}
+
+/// Map `data` read-only at guest address `gpa` using memory slot `slot`.
+/// Guest writes there exit to us as MMIO and are ignored, so firmware sees
+/// ROM (OVMF then keeps UEFI variables in RAM).
+fn map_rom(vm: &VmFd, slot: u32, gpa: u64, data: &[u8]) -> Result<Rom> {
+    let len = data.len().next_multiple_of(4096);
+    // SAFETY: anonymous private mapping, checked for failure.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(Error::Io("mapping firmware", std::io::Error::last_os_error()));
+    }
+    let rom = Rom { ptr, len };
+    // SAFETY: the mapping is `len` ≥ data.len() bytes and exclusively ours.
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len()) };
+    let region = kvm_userspace_memory_region {
+        slot,
+        flags: kvm_bindings::KVM_MEM_READONLY,
+        guest_phys_addr: gpa,
+        memory_size: len as u64,
+        userspace_addr: ptr as u64,
+    };
+    // SAFETY: the mapping outlives the VM (Rom is dropped after the VM fd).
+    unsafe { vm.set_user_memory_region(region) }.map_err(Error::Kvm)?;
+    Ok(rom)
+}
+
+/// Load OVMF the way QEMU lays out split pflash: code at the very top of the
+/// 4 GiB space, the variable store immediately below it.
+fn load_firmware(vm: &VmFd, first_slot: u32, fw: &Firmware) -> Result<Vec<Rom>> {
+    let code = std::fs::read(&fw.code).map_err(|e| Error::Io("reading UEFI firmware", e))?;
+    let vars = std::fs::read(&fw.vars).map_err(|e| Error::Io("reading UEFI variable store", e))?;
+    if code.len() % 4096 != 0 || vars.len() % 4096 != 0 || code.len() + vars.len() > 16 << 20 {
+        return Err(Error::Setup("UEFI firmware files have unexpected sizes"));
+    }
+    let code_base = (1u64 << 32) - code.len() as u64;
+    let vars_base = code_base - vars.len() as u64;
+    log::info!(
+        "UEFI firmware: code {} at {code_base:#x}, variables {} at {vars_base:#x}",
+        fw.code.display(),
+        fw.vars.display()
+    );
+    Ok(vec![map_rom(vm, first_slot, code_base, &code)?, map_rom(vm, first_slot + 1, vars_base, &vars)?])
 }
 
 fn eventfd() -> Result<EventFd> {
@@ -148,22 +232,53 @@ impl Vm {
             unsafe { vm.set_user_memory_region(r) }.map_err(Error::Kvm)?;
         }
 
-        // Firmware tables and the kernel.
-        regs::write_boot_tables(&mem)?;
-        mptable::write(&mem, config.vcpus)?;
-        let rsdp = acpi::write(&mem, config.vcpus, PCI_SLOTS)?;
-        let cmdline = config.effective_cmdline();
-        log::info!("kernel command line: {cmdline}");
-        let entry = boot::load_linux(
-            &mem,
-            &boot::KernelSpec {
-                kernel: &config.kernel,
-                initrd: config.initrd.as_deref(),
-                cmdline: &cmdline,
-                rsdp: Some(rsdp),
-            },
-            mem_bytes,
-        )?;
+        let window = pci_window(mem_bytes);
+        let blobs = acpi::build_blobs(config.vcpus, PCI_SLOTS, window);
+        let mut roms = vec![];
+        let mut fw_cfg = None;
+        let entry = match &config.firmware {
+            None => {
+                // Direct kernel boot: we play firmware and write the tables.
+                regs::write_boot_tables(&mem)?;
+                mptable::write(&mem, config.vcpus)?;
+                let rsdp = acpi::write(&mem, &blobs)?;
+                let cmdline = config.effective_cmdline();
+                log::info!("kernel command line: {cmdline}");
+                Some(boot::load_linux(
+                    &mem,
+                    &boot::KernelSpec {
+                        kernel: &config.kernel,
+                        initrd: config.initrd.as_deref(),
+                        cmdline: &cmdline,
+                        rsdp: Some(rsdp),
+                    },
+                    mem_bytes,
+                )?)
+            }
+            Some(fw) => {
+                if !kvm.check_extension(Cap::ReadonlyMem) {
+                    return Err(Error::Setup("host KVM can't map read-only memory for firmware"));
+                }
+                roms = load_firmware(&vm, mem.num_regions() as u32, fw)?;
+                // Hand firmware the memory map, CPUs and ACPI tables via fw_cfg.
+                let mut f = FwCfg::new();
+                f.add_item(fw_cfg::NB_CPUS, (config.vcpus as u16).to_le_bytes().to_vec());
+                f.add_item(fw_cfg::MAX_CPUS, (config.vcpus as u16).to_le_bytes().to_vec());
+                f.add_item(fw_cfg::RAM_SIZE, mem_bytes.to_le_bytes().to_vec());
+                f.add_item(fw_cfg::BOOT_MENU, 0u16.to_le_bytes().to_vec());
+                let low_end = mem_bytes.min(MMIO_HOLE_START);
+                let mut e820 = vec![(0, low_end, E820_RAM)];
+                if mem_bytes > MMIO_HOLE_START {
+                    e820.push((HIGH_RAM_START, mem_bytes - MMIO_HOLE_START, E820_RAM));
+                }
+                f.add_file("etc/e820", fw_cfg::e820_file(&e820));
+                f.add_file("etc/acpi/rsdp", blobs.rsdp.clone());
+                f.add_file("etc/acpi/tables", blobs.tables.clone());
+                f.add_file("etc/table-loader", blobs.loader_commands());
+                fw_cfg = Some(f);
+                None
+            }
+        };
 
         let control = Arc::new(VmControl::new().map_err(|e| Error::Io("eventfd", e))?);
         let io_bus = Bus::new();
@@ -180,21 +295,34 @@ impl Vm {
             .insert(Arc::new(Mutex::new(Cmos::new(mem_bytes, Box::new(HostClock)))), 0x70, 2)
             .map_err(dev_err)?;
 
-        // ACPI power management, with the SCI as a level-triggered line.
+        io_bus.insert(Arc::new(Mutex::new(DebugCon::default())), 0x402, 1).map_err(dev_err)?;
+        if let Some(f) = fw_cfg {
+            io_bus.insert(Arc::new(Mutex::new(f)), fw_cfg::PORT, fw_cfg::LEN).map_err(dev_err)?;
+        }
+
+        // ACPI power management, with the SCI as a level-triggered line. Its
+        // I/O block is placed by the PIIX4 PM function below.
         let (sci_line, sci_resample) = Self::level_irq(&vm, SCI_IRQ)?;
         let pm = Arc::new(Mutex::new(PowerManagement::new(sci_line.clone(), control.clone())));
-        io_bus.insert(pm.clone(), PM_BASE as u64, PM_LEN as u64).map_err(dev_err)?;
         {
             let pm = pm.clone();
             spawn_resampler("sci-resample".into(), sci_resample, sci_line, move || pm.lock().unwrap().sci_pending())
                 .map_err(|e| Error::Io("spawning interrupt thread", e))?;
         }
 
-        // PCI: host bridge plus one virtio-blk per disk, slots 1…
-        let mut root = PciRoot::new(mmio_bus.clone(), PCI_SLOTS, control.clone());
+        // PCI: i440FX host bridge, PIIX ISA + PM at 00:01, disks from 00:03.
+        let mut root = PciRoot::new(mmio_bus.clone(), PCI_SLOTS, window, control.clone());
+        let pci_err = |e: crate::devices::pci::PciError| Error::Device(e.to_string());
+        root.add_function(PCI_SLOT_PIIX, 0, Arc::new(Mutex::new(IsaBridge::new()))).map_err(pci_err)?;
+        let pm_fn = PmFunction::new(io_bus.clone(), pm.clone(), PM_BASE);
+        root.add_function(PCI_SLOT_PIIX, 3, Arc::new(Mutex::new(pm_fn))).map_err(pci_err)?;
         for (i, disk) in config.disks.iter().enumerate() {
-            let slot = i as u8 + 1;
-            let blk = Block::open(&disk.path, disk.read_only).map_err(|e| Error::Io("opening disk image", e))?;
+            let slot = PCI_FIRST_DEVICE_SLOT + i as u8;
+            let mut blk = Block::open(&disk.path, disk.read_only || disk.cdrom)
+                .map_err(|e| Error::Io("opening disk image", e))?;
+            if disk.cdrom {
+                blk = blk.with_block_size(2048);
+            }
             let (line, resample) = Self::level_irq(&vm, pci_intx_gsi(slot))?;
             // Interrupt::signal raises the line; the resampler re-raises it
             // after EOI for as long as ISR is still set.
@@ -207,8 +335,8 @@ impl Vm {
                 })
                 .map_err(|e| Error::Io("spawning interrupt thread", e))?;
             }
-            root.add(slot, dev).map_err(|e| Error::Device(e.to_string()))?;
-            log::info!("disk {} on PCI 00:{slot:02x}.0", disk.path.display());
+            root.add(slot, dev).map_err(pci_err)?;
+            log::info!("{} {} on PCI 00:{slot:02x}.0", if disk.cdrom { "CD" } else { "disk" }, disk.path.display());
         }
         io_bus.insert(Arc::new(Mutex::new(root)), PCI_CONFIG_PORT as u64, 8).map_err(dev_err)?;
 
@@ -218,11 +346,14 @@ impl Vm {
         for id in 0..config.vcpus {
             let fd = vm.create_vcpu(id as u64).map_err(Error::Kvm)?;
             let v = Vcpu::new(id, fd, io_bus.clone(), mmio_bus.clone(), control.clone());
-            v.configure(&supported, config.vcpus, entry)?;
+            match entry {
+                Some(entry) => v.configure(&supported, config.vcpus, entry)?,
+                None => v.configure_firmware(&supported, config.vcpus)?,
+            }
             vcpus.push(v);
         }
 
-        Ok(Self { _kvm: kvm, _vm: vm, _mem: mem, control, serial, pm, vcpus, threads: vec![] })
+        Ok(Self { _kvm: kvm, _vm: vm, _mem: mem, control, serial, pm, vcpus, threads: vec![], _roms: roms })
     }
 
     /// A level-triggered line on `gsi`: (line to raise, resample eventfd).
@@ -309,7 +440,7 @@ mod tests {
         assert!(VmConfig { vcpus: 0, ..Default::default() }.validate().is_err());
         assert!(VmConfig { vcpus: 33, ..Default::default() }.validate().is_err());
         assert!(VmConfig { mem_mib: 64, ..Default::default() }.validate().is_err());
-        let disks = (0..8).map(|i| DiskConfig { path: format!("{i}").into(), read_only: false }).collect();
+        let disks = (0..14).map(|i| DiskConfig { path: format!("{i}").into(), ..Default::default() }).collect();
         assert!(VmConfig { disks, ..Default::default() }.validate().is_err());
         assert!(VmConfig::default().validate().is_ok());
     }

@@ -90,8 +90,8 @@ pub fn key_bytes(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>>
     }
 }
 
-/// Draw the console. Returns bytes the user typed, if the console has focus.
-pub fn show(ui: &mut egui::Ui, parser: &mut vt100::Parser, live: bool) -> Vec<u8> {
+/// Draw the console. Returns the bytes typed (if focused) and where it was drawn.
+pub fn show(ui: &mut egui::Ui, parser: &mut vt100::Parser, live: bool) -> (Vec<u8>, egui::Rect) {
     let (rows, cols) = parser.screen().size();
     let (rows, cols) = (rows.get(), cols.get());
     // Scale the font so the whole terminal fits the space available, like a
@@ -212,7 +212,7 @@ pub fn show(ui: &mut egui::Ui, parser: &mut vt100::Parser, live: bool) -> Vec<u8
             parser.screen_mut().set_scrollback(0);
         }
     }
-    out
+    (out, rect)
 }
 
 #[cfg(test)]

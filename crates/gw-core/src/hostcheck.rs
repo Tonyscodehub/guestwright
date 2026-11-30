@@ -34,6 +34,15 @@ pub const OVMF_PATHS: [&str; 4] = [
     "/usr/share/edk2/ovmf/OVMF_CODE.fd",
 ];
 
+/// The OVMF code image and its matching variable-store template, if installed.
+/// Secure Boot builds (`*.secboot.fd`) need SMM emulation, so they're not used.
+pub fn find_ovmf() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    OVMF_PATHS.iter().find_map(|code| {
+        let vars = code.replace("CODE", "VARS");
+        (Path::new(code).is_file() && Path::new(&vars).is_file()).then(|| (code.into(), vars.into()))
+    })
+}
+
 pub fn which(bin: &str) -> bool {
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))

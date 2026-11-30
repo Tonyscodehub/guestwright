@@ -158,13 +158,29 @@ impl VmDef {
         }
     }
 
-    /// Why this VM can't start yet, if it can't.
+    /// Why this VM can't start, if it can't.
     pub fn start_blocker(&self) -> Option<&'static str> {
         match self.boot {
-            Boot::Uefi { .. } => Some("UEFI and Windows guests arrive in phase 2 of the VMM"),
+            Boot::Uefi { .. } if crate::hostcheck::find_ovmf().is_none() => {
+                Some("it needs the OVMF UEFI firmware: sudo apt install ovmf")
+            }
+            _ => None,
+        }
+    }
+
+    /// What doesn't work yet for this kind of VM, to show alongside it.
+    pub fn limitations(&self) -> Option<&'static str> {
+        match self.boot {
+            Boot::Uefi { .. } => Some(
+                "UEFI boot is in preview: the firmware runs on the serial console. The display, \
+                 keyboard and mouse, NVMe disk and TPM that the Windows installer needs come next.",
+            ),
             Boot::DirectKernel { .. } => None,
         }
     }
+
+    /// This VM's own copy of the UEFI variable store.
+    pub const VARS_FILE: &'static str = "uefi-vars.fd";
 }
 
 #[cfg(test)]
@@ -214,7 +230,8 @@ mod tests {
         def.save(d.path()).unwrap();
         let back = VmDef::load(d.path()).unwrap();
         assert_eq!(back, def);
-        assert!(back.start_blocker().is_some());
+        assert!(back.limitations().is_some());
+        assert_eq!(back.start_blocker().is_some(), crate::hostcheck::find_ovmf().is_none());
     }
 
     #[test]

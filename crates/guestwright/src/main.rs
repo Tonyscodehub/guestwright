@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use gw_vmm::{DiskConfig, ExitReason, Vm, VmConfig};
+use gw_vmm::{DiskConfig, ExitReason, Firmware, Vm, VmConfig};
 
 #[derive(Parser)]
 #[command(name = "guestwright", version, about = "Guestwright – a Rust hypervisor for Linux desktops")]
@@ -69,10 +69,7 @@ fn parse_disk(spec: &str) -> anyhow::Result<DiskConfig> {
         Some((_, other)) => anyhow::bail!("unknown disk option '{other}' (use ro or rw)"),
         None => (spec, false),
     };
-    Ok(DiskConfig {
-        path: path.into(),
-        read_only: ro,
-    })
+    Ok(DiskConfig { path: path.into(), read_only: ro, cdrom: false })
 }
 
 /// Turn a saved VM definition into a VMM configuration.
@@ -81,24 +78,38 @@ fn config_from_def(dir: &std::path::Path) -> anyhow::Result<VmConfig> {
     let def = VmDef::load(dir)?;
     def.validate()?;
     if let Some(why) = def.start_blocker() {
-        anyhow::bail!("{} can't start yet: {why}", def.name);
+        anyhow::bail!("{} can't start: {why}", def.name);
     }
-    let Boot::DirectKernel { kernel, initrd, append } = def.boot else {
-        unreachable!("start_blocker covers every other boot mode")
-    };
-    Ok(VmConfig {
-        mem_mib: def.memory_mib,
-        vcpus: def.cpus,
-        kernel,
-        initrd,
-        cmdline: None,
-        extra_cmdline: (!append.trim().is_empty()).then_some(append),
-        disks: def
-            .disks
-            .iter()
-            .map(|d| DiskConfig { path: VmDef::resolve(dir, &d.path), read_only: d.read_only })
-            .collect(),
-    })
+    let mut disks: Vec<DiskConfig> = def
+        .disks
+        .iter()
+        .map(|d| DiskConfig { path: VmDef::resolve(dir, &d.path), read_only: d.read_only, cdrom: false })
+        .collect();
+    let mut config = VmConfig { mem_mib: def.memory_mib, vcpus: def.cpus, ..Default::default() };
+    match def.boot {
+        Boot::DirectKernel { kernel, initrd, append } => {
+            config.kernel = kernel;
+            config.initrd = initrd;
+            config.extra_cmdline = (!append.trim().is_empty()).then_some(append);
+        }
+        Boot::Uefi { iso, .. } => {
+            let (code, template) = gw_core::hostcheck::find_ovmf()
+                .ok_or_else(|| anyhow::anyhow!("OVMF isn't installed: sudo apt install ovmf"))?;
+            // Each VM gets its own variable store, copied from the template once.
+            let vars = dir.join(VmDef::VARS_FILE);
+            if !vars.exists() {
+                std::fs::copy(&template, &vars)
+                    .map_err(|e| anyhow::anyhow!("copying {}: {e}", template.display()))?;
+            }
+            config.firmware = Some(Firmware { code, vars });
+            // The install ISO goes first, so firmware finds it before blank disks.
+            if let Some(iso) = iso {
+                disks.insert(0, DiskConfig { path: iso, read_only: true, cdrom: true });
+            }
+        }
+    }
+    config.disks = disks;
+    Ok(config)
 }
 
 fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
@@ -116,6 +127,7 @@ fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
                 .iter()
                 .map(|d| parse_disk(d))
                 .collect::<anyhow::Result<_>>()?,
+            firmware: None,
         },
     };
 

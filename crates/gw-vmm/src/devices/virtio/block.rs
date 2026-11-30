@@ -14,6 +14,7 @@ const SECTOR_SHIFT: u64 = 9;
 const SECTOR_SIZE: u64 = 1 << SECTOR_SHIFT;
 
 const VIRTIO_BLK_F_RO: u64 = 1 << 5;
+const VIRTIO_BLK_F_BLK_SIZE: u64 = 1 << 6;
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 
 const T_IN: u32 = 0;
@@ -36,6 +37,8 @@ pub struct Block {
     mem: Option<GuestMemoryMmap>,
     interrupt: Option<Arc<Interrupt>>,
     acked: u64,
+    /// Logical block size advertised to the driver (2048 for ISO images).
+    block_size: Option<u32>,
 }
 
 impl Block {
@@ -54,11 +57,23 @@ impl Block {
             mem: None,
             interrupt: None,
             acked: 0,
+            block_size: None,
         })
     }
 
-    fn config(&self) -> [u8; 8] {
-        self.sectors.to_le_bytes()
+    /// Advertise a logical block size, e.g. 2048 so firmware treats an ISO
+    /// image like a CD (El Torito boot needs that).
+    pub fn with_block_size(mut self, size: u32) -> Self {
+        self.block_size = Some(size);
+        self
+    }
+
+    fn config(&self) -> [u8; 24] {
+        // capacity (u64, in 512-byte sectors), size_max, seg_max, geometry, blk_size
+        let mut c = [0u8; 24];
+        c[..8].copy_from_slice(&self.sectors.to_le_bytes());
+        c[20..24].copy_from_slice(&self.block_size.unwrap_or(512).to_le_bytes());
+        c
     }
 
     /// Handle one request; returns (status, bytes written into the guest).
@@ -159,6 +174,9 @@ impl VirtioDevice for Block {
         let mut f = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH;
         if self.read_only {
             f |= VIRTIO_BLK_F_RO;
+        }
+        if self.block_size.is_some() {
+            f |= VIRTIO_BLK_F_BLK_SIZE;
         }
         f
     }
@@ -339,6 +357,21 @@ mod tests {
         let mut b = [0u8; 8];
         t.read(0x100, &mut b);
         assert_eq!(u64::from_le_bytes(b), 10);
+    }
+
+    #[test]
+    fn iso_block_size_is_advertised() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        f.as_file().set_len(2048 * 4).unwrap();
+        let b = Block::open(f.path(), true).unwrap().with_block_size(2048);
+        assert_ne!(b.features() & VIRTIO_BLK_F_BLK_SIZE, 0);
+        assert_ne!(b.features() & VIRTIO_BLK_F_RO, 0);
+        let mut v = [0u8; 4];
+        b.read_config(20, &mut v);
+        assert_eq!(u32::from_le_bytes(v), 2048);
+        let mut cap = [0u8; 8];
+        b.read_config(0, &mut cap);
+        assert_eq!(u64::from_le_bytes(cap), 16, "capacity stays in 512-byte sectors");
     }
 
     #[test]

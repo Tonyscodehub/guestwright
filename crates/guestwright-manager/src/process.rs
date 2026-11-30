@@ -22,6 +22,8 @@ pub const EXIT_GUEST_RESET: i32 = 3;
 pub enum RunState {
     Running,
     ShuttingDown { since: Instant },
+    /// The user pulled the plug; exiting is expected.
+    TurningOff,
 }
 
 pub struct VmProcess {
@@ -35,20 +37,25 @@ pub struct VmProcess {
 }
 
 /// Where the `guestwright` CLI lives: `$GUESTWRIGHT_VMM` if set (for
-/// development), next to this binary, else on PATH.
+/// development), next to this binary if it's executable, the installed copy
+/// in ~/.local/bin, else whatever is on PATH.
 pub fn vmm_binary() -> PathBuf {
     if let Some(p) = std::env::var_os("GUESTWRIGHT_VMM") {
         return PathBuf::from(p);
     }
-    if let Ok(me) = std::env::current_exe() {
-        if let Some(dir) = me.parent() {
-            let p = dir.join("guestwright");
-            if p.is_file() {
-                return p;
-            }
-        }
+    let mut candidates = vec![];
+    if let Some(dir) = std::env::current_exe().ok().and_then(|me| me.parent().map(|d| d.to_path_buf())) {
+        candidates.push(dir.join("guestwright"));
     }
-    PathBuf::from("guestwright")
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/bin/guestwright"));
+    }
+    candidates.into_iter().find(|p| is_executable(p)).unwrap_or_else(|| PathBuf::from("guestwright"))
+}
+
+pub fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
 }
 
 pub fn new_console() -> vt100::Parser {
@@ -165,6 +172,7 @@ impl VmProcess {
     /// Pull the plug.
     pub fn turn_off(&mut self) {
         push_log(&self.log, "turned off".into());
+        self.state = RunState::TurningOff;
         let _ = self.child.kill();
     }
 
@@ -260,6 +268,19 @@ mod tests {
         assert_eq!(cpu_percent(200, 1.0, 100, 4), 50.0);
         assert_eq!(cpu_percent(0, 0.0, 100, 4), 0.0);
         assert_eq!(cpu_percent(10_000, 1.0, 100, 1), 100.0);
+    }
+
+    #[test]
+    fn executable_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("guestwright");
+        std::fs::write(&f, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable(&f));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable(&f));
+        assert!(!is_executable(d.path()));
     }
 
     #[test]
