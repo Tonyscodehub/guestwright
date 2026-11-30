@@ -88,9 +88,12 @@ impl Vcpu {
     /// For firmware boot: CPUID only. KVM creates vCPUs in the x86 reset
     /// state (CS:IP = F000:FFF0, executing from the top of flash), and APs
     /// wait for INIT/SIPI from the firmware.
-    pub fn configure_firmware(&self, supported: &kvm_bindings::CpuId, count: u8) -> Result<()> {
+    pub fn configure_firmware(&self, supported: &kvm_bindings::CpuId, count: u8, hyperv: bool) -> Result<()> {
         let mut c = supported.clone();
         cpuid::patch(&mut c, self.id, count);
+        if hyperv {
+            cpuid::add_hyperv(&mut c);
+        }
         self.fd.set_cpuid2(&c).map_err(Error::Vcpu)
     }
 

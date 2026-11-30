@@ -86,7 +86,12 @@ fn config_from_def(dir: &std::path::Path) -> anyhow::Result<VmConfig> {
         .iter()
         .map(|d| DiskConfig { path: VmDef::resolve(dir, &d.path), read_only: d.read_only, cdrom: false })
         .collect();
-    let mut config = VmConfig { mem_mib: def.memory_mib, vcpus: def.cpus, ..Default::default() };
+    let mut config = VmConfig {
+        mem_mib: def.memory_mib,
+        vcpus: def.cpus,
+        hyperv: def.guest_os.is_windows(),
+        ..Default::default()
+    };
     match def.boot {
         Boot::DirectKernel { kernel, initrd, append } => {
             config.kernel = kernel;
@@ -132,6 +137,7 @@ fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
                 .collect::<anyhow::Result<_>>()?,
             firmware: None,
             display: None,
+            hyperv: false,
         },
     };
 

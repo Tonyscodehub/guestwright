@@ -58,6 +58,8 @@ pub struct VmConfig {
     pub disks: Vec<DiskConfig>,
     /// Boot this firmware instead of a kernel.
     pub firmware: Option<Firmware>,
+    /// Present Hyper-V enlightenments (for Windows guests).
+    pub hyperv: bool,
     /// Add a display. `Some(None)`: a display nobody is watching;
     /// `Some(Some(path))`: share its framebuffer through that file.
     pub display: Option<Option<PathBuf>>,
@@ -75,6 +77,7 @@ impl Default for VmConfig {
             disks: vec![],
             firmware: None,
             display: None,
+            hyperv: false,
         }
     }
 }
@@ -368,13 +371,16 @@ impl Vm {
 
         // vCPUs.
         let supported = kvm.get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES).map_err(Error::Kvm)?;
+        if config.hyperv {
+            log::info!("presenting Hyper-V enlightenments (reference TSC, relaxed timing, APIC MSRs)");
+        }
         let mut vcpus = Vec::new();
         for id in 0..config.vcpus {
             let fd = vm.create_vcpu(id as u64).map_err(Error::Kvm)?;
             let v = Vcpu::new(id, fd, io_bus.clone(), mmio_bus.clone(), control.clone());
             match entry {
                 Some(entry) => v.configure(&supported, config.vcpus, entry)?,
-                None => v.configure_firmware(&supported, config.vcpus)?,
+                None => v.configure_firmware(&supported, config.vcpus, config.hyperv)?,
             }
             vcpus.push(v);
         }

@@ -323,6 +323,12 @@ impl DisplayView {
         }
         self.send_keys(&keys);
 
+        // egui sets the pointer shape (and visibility) every frame; keep
+        // ours hidden while captured.
+        if self.captured {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+
         // Keep the hidden pointer away from the window edges so it never
         // stops moving: put it back in the middle when it strays.
         if self.captured {
