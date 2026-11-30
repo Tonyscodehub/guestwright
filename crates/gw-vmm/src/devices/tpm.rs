@@ -175,14 +175,27 @@ impl BusDevice for TpmCrb {
 /// A swtpm left over from a VMM that didn't shut down cleanly still holds
 /// the state folder's lock: stop it, if it really is swtpm for this folder.
 fn stop_stale(pid_file: &Path, state_dir: &Path) {
-    let Some(pid) = std::fs::read_to_string(pid_file).ok().and_then(|p| p.trim().parse::<i32>().ok()) else {
-        return;
-    };
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let cmdline = String::from_utf8_lossy(&cmdline);
-    if !cmdline.starts_with("swtpm") || !cmdline.contains(&*state_dir.to_string_lossy()) {
-        return;
+    // The pid file, then any swtpm whose command line names this folder
+    // (older builds didn't write a pid file).
+    let mut pids: Vec<i32> =
+        std::fs::read_to_string(pid_file).ok().and_then(|p| p.trim().parse().ok()).into_iter().collect();
+    if let Ok(procs) = std::fs::read_dir("/proc") {
+        pids.extend(procs.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()));
     }
+    let wanted = format!("dir={}\0", state_dir.display());
+    pids.sort_unstable();
+    pids.dedup();
+    for pid in pids {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let cmdline = String::from_utf8_lossy(&cmdline);
+        let is_swtpm = cmdline.split('\0').next().is_some_and(|a| a == "swtpm" || a.ends_with("/swtpm"));
+        if is_swtpm && cmdline.contains(&wanted) {
+            stop_pid(pid);
+        }
+    }
+}
+
+fn stop_pid(pid: i32) {
     log::warn!("TPM: stopping a leftover swtpm (pid {pid})");
     unsafe {
         libc::kill(pid, libc::SIGTERM);
@@ -445,8 +458,10 @@ mod tests {
         // Firmware's TPM2_Startup(CLEAR) gets TPM_RC_INITIALIZE, which it accepts.
         let r = s.execute(&[0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x44, 0, 0]);
         assert_eq!(&r[6..10], &[0, 0, 1, 0]);
-        // A leftover swtpm (its VMM killed without cleanup) is stopped.
+        // A leftover swtpm (its VMM killed without cleanup) is stopped, even
+        // without its pid file.
         std::mem::forget(s);
+        std::fs::remove_file(dir.path().join("swtpm.pid")).unwrap();
         let s = Swtpm::spawn(dir.path()).unwrap();
         // Restarting on the same state works (the lock is released).
         drop(s);
