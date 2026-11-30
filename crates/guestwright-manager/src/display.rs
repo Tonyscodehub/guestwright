@@ -21,14 +21,18 @@ use crate::keymap;
 /// Read-only view of the display file.
 struct Mapping {
     ptr: *const u8,
+    /// Which file is mapped: a restarted VM puts a new one in its place.
+    ino: u64,
 }
 
 impl Mapping {
     fn open(path: &Path) -> Option<Self> {
         let f = std::fs::File::open(path).ok()?;
-        if f.metadata().ok()?.len() < FILE_SIZE as u64 {
+        let meta = f.metadata().ok()?;
+        if meta.len() < FILE_SIZE as u64 {
             return None;
         }
+        let ino = std::os::unix::fs::MetadataExt::ino(&meta);
         // SAFETY: read-only shared mapping of a file at least FILE_SIZE long.
         let ptr = unsafe {
             libc::mmap(
@@ -40,7 +44,7 @@ impl Mapping {
                 0,
             )
         };
-        (ptr != libc::MAP_FAILED).then_some(Self { ptr: ptr as *const u8 })
+        (ptr != libc::MAP_FAILED).then_some(Self { ptr: ptr as *const u8, ino })
     }
 
     fn mode(&self) -> Option<Mode> {
@@ -269,6 +273,13 @@ impl DisplayView {
 
     /// Pull the latest frame into the texture if it changed.
     fn refresh(&mut self, ctx: &egui::Context) {
+        // Follow the VM to a new display file when it restarts.
+        if let Some(m) = &self.mapping {
+            let current = std::fs::metadata(&self.shm).map(|md| std::os::unix::fs::MetadataExt::ino(&md)).ok();
+            if current != Some(m.ino) {
+                self.mapping = None;
+            }
+        }
         if self.mapping.is_none() {
             self.mapping = Mapping::open(&self.shm);
         }

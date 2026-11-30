@@ -50,7 +50,16 @@ impl SharedFb {
     /// memfd if there's no path (nobody watching).
     pub fn create(path: Option<&Path>) -> std::io::Result<Self> {
         let file = match path {
-            Some(p) => std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(p)?,
+            // A fresh file renamed into place, never the old one truncated:
+            // the Manager may still have the previous run's file mapped, and
+            // shrinking a mapped file kills the reader with SIGBUS.
+            Some(p) => {
+                let tmp = p.with_extension(format!("new-{}", std::process::id()));
+                let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp)?;
+                f.set_len(FILE_SIZE as u64)?;
+                std::fs::rename(&tmp, p)?;
+                f
+            }
             None => {
                 // SAFETY: memfd_create with a static NUL-terminated name.
                 let fd = unsafe { libc::memfd_create(c"guestwright-fb".as_ptr(), libc::MFD_CLOEXEC) };
