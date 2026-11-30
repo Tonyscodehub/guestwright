@@ -164,6 +164,9 @@ impl VmDef {
             Boot::Uefi { .. } if crate::hostcheck::find_ovmf().is_none() => {
                 Some("it needs the OVMF UEFI firmware: sudo apt install ovmf")
             }
+            _ if self.tpm && !crate::hostcheck::which("swtpm") => {
+                Some("its TPM needs swtpm: sudo apt install swtpm (or turn the TPM off in Settings)")
+            }
             _ => None,
         }
     }
@@ -173,8 +176,8 @@ impl VmDef {
         match self.boot {
             Boot::Uefi { .. } => Some(
                 "UEFI boot is in preview. Disks and the install DVD are on a SATA controller Windows has \
-                 drivers for. There's no TPM or Secure Boot yet, so Windows 11 Setup needs its \
-                 requirement checks bypassed, and UEFI settings aren't kept between restarts.",
+                 drivers for. There's a TPM 2.0 but no Secure Boot yet, so Windows 11 Setup \
+                 needs its Secure Boot check bypassed, and UEFI settings aren't kept between restarts.",
             ),
             Boot::DirectKernel { .. } => None,
         }

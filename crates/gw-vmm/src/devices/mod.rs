@@ -8,4 +8,5 @@ pub mod legacy;
 pub mod pci;
 pub mod pm;
 pub mod ps2;
+pub mod tpm;
 pub mod virtio;

@@ -238,6 +238,8 @@ pub enum Resource {
     MemRange64 { min: u64, max: u64 },
     /// Extended interrupt descriptor (level, active-high, shared).
     Interrupt(u32),
+    /// 32-bit fixed memory range (`Memory32Fixed`, read-write).
+    Memory32Fixed { base: u32, len: u32 },
 }
 
 impl Resource {
@@ -284,6 +286,13 @@ impl Resource {
                 for v in [0u64, min, max, 0, max - min + 1] {
                     out.extend_from_slice(&v.to_le_bytes());
                 }
+            }
+            Resource::Memory32Fixed { base, len } => {
+                out.push(0x86);
+                out.extend_from_slice(&9u16.to_le_bytes());
+                out.push(1); // read-write
+                out.extend_from_slice(&base.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
             }
             Resource::Interrupt(gsi) => {
                 out.push(0x89);

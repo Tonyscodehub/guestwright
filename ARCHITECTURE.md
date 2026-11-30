@@ -73,7 +73,8 @@ One broker on the host. Every participant (the host desktop and each guest) is a
 | 2a | i440FX/PIIX machine identity, fw_cfg (CPUs, E820, ACPI table-loader), OVMF boot from ROM, ISO as a CD | **Done – Windows Boot Manager loads from the ISO** |
 | 2b | Display (bochs-display + framebuffer in the Manager), PS/2 keyboard and mouse | **Done – Windows Setup runs; mouse verified under X11** (Wayland pointer lock in 0.6.0) |
 | 2c | AHCI SATA controller: ATA disks and an ATAPI DVD drive, used by UEFI guests (inbox drivers in Windows and OVMF) | **Built; awaiting install test** |
-| 2d | TPM 2.0 (swtpm), persistent UEFI variables and Secure Boot, NVMe | Next |
+| 2d | TPM 2.0: CRB interface (ACPI TPM2 table, MSFT0101 device) backed by swtpm, state in the VM folder | **Built; awaiting install test** |
+| 2e | Persistent UEFI variables and Secure Boot, NVMe | Next |
 | 1b | ioeventfd worker threads, MSI-X, virtio-net, vsock | Next |
 | 3 | Guestwright Tools for Windows: agent service, installer with virtio drivers | |
 | 4 | Seamless windows on Wayland, X11 fallback | Protocol and window model done |

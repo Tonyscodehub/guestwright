@@ -1,0 +1,381 @@
+//! TPM 2.0 behind the command/response buffer (CRB) interface, backed by
+//! swtpm, the software TPM QEMU and libvirt use.
+//!
+//! The guest sees locality 0 at TPM_CRB_BASE: control registers, then the
+//! command/response buffer at 0x80. When it writes CRB_CTRL_START we pass
+//! the command to swtpm and copy the response back before returning, so
+//! START always reads 0 afterwards. The TPM's state (keys, NV, the
+//! endorsement seed) lives in the VM's folder and survives restarts.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use super::bus::BusDevice;
+use crate::layout::TPM_CRB_BASE;
+
+const LOC_STATE: u64 = 0x00;
+const LOC_CTRL: u64 = 0x08;
+const LOC_STS: u64 = 0x0c;
+const INTF_ID: u64 = 0x30;
+const INTF_ID_HI: u64 = 0x34;
+const CTRL_EXT: u64 = 0x38;
+const CTRL_REQ: u64 = 0x40;
+const CTRL_STS: u64 = 0x44;
+const CTRL_CANCEL: u64 = 0x48;
+const CTRL_START: u64 = 0x4c;
+const INT_ENABLE: u64 = 0x50;
+const INT_STS: u64 = 0x54;
+const CMD_SIZE: u64 = 0x58;
+const CMD_LADDR: u64 = 0x5c;
+const CMD_HADDR: u64 = 0x60;
+const RSP_SIZE: u64 = 0x64;
+const RSP_ADDR: u64 = 0x68;
+const RSP_ADDR_HI: u64 = 0x6c;
+const DATA: u64 = 0x80;
+const PAGE: u64 = 0x1000;
+const BUF_SIZE: usize = (PAGE - DATA) as usize;
+
+/// CRB, version CRB, 64-byte transfers, CRB supported and selected.
+const INTERFACE_ID: u32 = 1 | 1 << 4 | 3 << 11 | 1 << 14 | 1 << 17;
+const IBM_VID: u32 = 0x1014;
+
+const TPM_RC_FAILURE: u32 = 0x101;
+
+/// Something that executes TPM 2.0 commands.
+pub trait TpmBackend: Send {
+    fn execute(&mut self, command: &[u8]) -> Vec<u8>;
+}
+
+/// A TPM 2.0 error response with `rc`.
+fn error_response(rc: u32) -> Vec<u8> {
+    let mut r = vec![0x80, 0x01];
+    r.extend_from_slice(&10u32.to_be_bytes());
+    r.extend_from_slice(&rc.to_be_bytes());
+    r
+}
+
+pub struct TpmCrb {
+    backend: Box<dyn TpmBackend>,
+    granted: bool,
+    idle: bool,
+    int_enable: u32,
+    buf: Vec<u8>,
+}
+
+impl TpmCrb {
+    pub fn new(backend: Box<dyn TpmBackend>) -> Self {
+        Self { backend, granted: false, idle: true, int_enable: 0, buf: vec![0; BUF_SIZE] }
+    }
+
+    fn reg(&self, off: u64) -> u32 {
+        let data = (TPM_CRB_BASE + DATA) as u32;
+        match off {
+            // tpmRegValidSts, established, and locality 0 assigned once granted.
+            LOC_STATE => 0x81 | if self.granted { 0x2 } else { 0 },
+            LOC_STS => self.granted as u32,
+            INTF_ID => INTERFACE_ID,
+            INTF_ID_HI => IBM_VID,
+            CTRL_STS => if self.idle { 0x2 } else { 0 },
+            INT_ENABLE => self.int_enable,
+            CMD_SIZE | RSP_SIZE => BUF_SIZE as u32,
+            CMD_LADDR | RSP_ADDR => data,
+            CMD_HADDR | RSP_ADDR_HI | CTRL_EXT | CTRL_REQ | CTRL_CANCEL | CTRL_START | INT_STS => 0,
+            _ => 0,
+        }
+    }
+
+    fn write_reg(&mut self, off: u64, v: u32) {
+        match off {
+            LOC_CTRL => {
+                if v & 1 != 0 {
+                    self.granted = true;
+                }
+                if v & 2 != 0 {
+                    self.granted = false;
+                }
+            }
+            CTRL_REQ => {
+                if v & 1 != 0 {
+                    self.idle = false; // cmdReady
+                }
+                if v & 2 != 0 {
+                    self.idle = true; // goIdle
+                }
+            }
+            CTRL_START if v & 1 != 0 => self.start(),
+            INT_ENABLE => self.int_enable = v,
+            _ => {}
+        }
+    }
+
+    fn start(&mut self) {
+        let len = u32::from_be_bytes(self.buf[2..6].try_into().unwrap()) as usize;
+        let response = if (10..=BUF_SIZE).contains(&len) {
+            self.backend.execute(&self.buf[..len])
+        } else {
+            log::warn!("TPM: malformed command of {len} bytes");
+            error_response(TPM_RC_FAILURE)
+        };
+        let n = response.len().min(BUF_SIZE);
+        self.buf[..n].copy_from_slice(&response[..n]);
+        self.idle = false;
+    }
+}
+
+impl BusDevice for TpmCrb {
+    fn read(&mut self, offset: u64, data: &mut [u8]) {
+        if offset >= PAGE {
+            // Localities 1–4 aren't implemented.
+            data.fill(0xff);
+            return;
+        }
+        if offset >= DATA {
+            let o = (offset - DATA) as usize;
+            let n = data.len().min(BUF_SIZE.saturating_sub(o));
+            data[..n].copy_from_slice(&self.buf[o..o + n]);
+            data[n..].fill(0);
+            return;
+        }
+        let base = offset & !3;
+        let mut bytes = self.reg(base).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&self.reg(base + 4).to_le_bytes());
+        let s = (offset - base) as usize;
+        let n = data.len().min(8 - s);
+        data[..n].copy_from_slice(&bytes[s..s + n]);
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) {
+        if offset >= PAGE {
+            return;
+        }
+        if offset >= DATA {
+            let o = (offset - DATA) as usize;
+            let n = data.len().min(BUF_SIZE.saturating_sub(o));
+            self.buf[o..o + n].copy_from_slice(&data[..n]);
+            return;
+        }
+        if offset & 3 == 0 {
+            for (k, chunk) in data.chunks(4).enumerate() {
+                let mut v = [0u8; 4];
+                v[..chunk.len()].copy_from_slice(chunk);
+                self.write_reg(offset + 4 * k as u64, u32::from_le_bytes(v));
+            }
+        } else if data.len() == 1 {
+            // Byte writes into a register (e.g. LOC_CTRL as a byte).
+            let shift = (offset & 3) * 8;
+            self.write_reg(offset & !3, (data[0] as u32) << shift);
+        }
+    }
+}
+
+/// swtpm running as our child, talking raw TPM 2.0 commands over a Unix socket.
+pub struct Swtpm {
+    child: Child,
+    stream: UnixStream,
+    socket: PathBuf,
+    ctrl: PathBuf,
+}
+
+impl Swtpm {
+    /// Start swtpm with its state in `state_dir` (created if needed).
+    pub fn spawn(state_dir: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(state_dir)?;
+        // Sockets beside the state: Ubuntu's AppArmor profile for swtpm lets
+        // it use files under $HOME and /tmp, but not $XDG_RUNTIME_DIR. Unix
+        // socket paths are limited to 107 bytes, so long folders use /tmp.
+        let pid = std::process::id();
+        let run = if state_dir.as_os_str().len() < 80 { state_dir.to_path_buf() } else { std::env::temp_dir() };
+        let socket = run.join(format!("gw-tpm-{pid}.sock"));
+        let ctrl = run.join(format!("gw-tpm-{pid}.ctrl"));
+        let _ = std::fs::remove_file(&socket);
+        let _ = std::fs::remove_file(&ctrl);
+        let mut cmd = Command::new("swtpm");
+        cmd.arg("socket")
+            .arg("--tpm2")
+            .arg("--tpmstate")
+            .arg(format!("dir={}", state_dir.display()))
+            .arg("--server")
+            .arg(format!("type=unixio,path={}", socket.display()))
+            .arg("--ctrl")
+            .arg(format!("type=unixio,path={}", ctrl.display()))
+            // Ready straight away; firmware's own TPM2_Startup then gets
+            // TPM_RC_INITIALIZE, which firmware accepts.
+            .arg("--flags")
+            .arg("not-need-init,startup-clear")
+            .arg("--log")
+            .arg(format!("level=1,file={}", state_dir.join("swtpm.log").display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // If the VMM dies, however it dies, take swtpm with it.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                std::io::Error::new(e.kind(), "swtpm isn't installed (sudo apt install swtpm)")
+            } else {
+                e
+            }
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match UnixStream::connect(&socket) {
+                Ok(s) => break s,
+                Err(e) => {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        let mut err = String::new();
+                        if let Some(mut s) = child.stderr.take() {
+                            let _ = s.read_to_string(&mut err);
+                        }
+                        return Err(std::io::Error::other(format!(
+                            "swtpm exited ({status}): {}",
+                            err.trim()
+                        )));
+                    }
+                    if Instant::now() > deadline {
+                        let _ = child.kill();
+                        return Err(std::io::Error::new(e.kind(), format!("swtpm didn't start: {e}")));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        // Key generation can take a few seconds.
+        stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+        log::info!("TPM 2.0: swtpm, state in {}", state_dir.display());
+        Ok(Self { child, stream, socket, ctrl })
+    }
+
+    fn transact(&mut self, command: &[u8]) -> std::io::Result<Vec<u8>> {
+        self.stream.write_all(command)?;
+        let mut header = [0u8; 10];
+        self.stream.read_exact(&mut header)?;
+        let len = u32::from_be_bytes(header[2..6].try_into().unwrap()) as usize;
+        if !(10..=BUF_SIZE).contains(&len) {
+            return Err(std::io::Error::other(format!("bad response length {len}")));
+        }
+        let mut response = header.to_vec();
+        response.resize(len, 0);
+        self.stream.read_exact(&mut response[10..])?;
+        Ok(response)
+    }
+}
+
+impl TpmBackend for Swtpm {
+    fn execute(&mut self, command: &[u8]) -> Vec<u8> {
+        match self.transact(command) {
+            Ok(r) => r,
+            Err(e) => {
+                log::error!("TPM: swtpm failed: {e}");
+                error_response(TPM_RC_FAILURE)
+            }
+        }
+    }
+}
+
+impl Drop for Swtpm {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.child.id() as i32, libc::SIGTERM);
+        }
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.socket);
+        let _ = std::fs::remove_file(&self.ctrl);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Echo(Vec<Vec<u8>>);
+    impl TpmBackend for Echo {
+        fn execute(&mut self, command: &[u8]) -> Vec<u8> {
+            self.0.push(command.to_vec());
+            let mut r = error_response(0);
+            r.extend_from_slice(&[0xaa, 0xbb]);
+            r[2..6].copy_from_slice(&12u32.to_be_bytes());
+            r
+        }
+    }
+
+    fn rd(t: &mut TpmCrb, off: u64) -> u32 {
+        let mut b = [0u8; 4];
+        t.read(off, &mut b);
+        u32::from_le_bytes(b)
+    }
+
+    #[test]
+    fn identifies_as_crb() {
+        let mut t = TpmCrb::new(Box::new(Echo(vec![])));
+        let id = rd(&mut t, INTF_ID);
+        assert_eq!(id & 0xf, 1);
+        assert_ne!(id & (1 << 14), 0);
+        assert_eq!(rd(&mut t, CMD_LADDR) as u64, TPM_CRB_BASE + DATA);
+        assert_eq!(rd(&mut t, CMD_SIZE) as usize, BUF_SIZE);
+        let mut q = [0u8; 8];
+        t.read(RSP_ADDR, &mut q);
+        assert_eq!(u64::from_le_bytes(q), TPM_CRB_BASE + DATA);
+    }
+
+    #[test]
+    fn locality_and_command_flow() {
+        let mut t = TpmCrb::new(Box::new(Echo(vec![])));
+        assert_eq!(rd(&mut t, LOC_STS), 0);
+        t.write(LOC_CTRL, &1u32.to_le_bytes());
+        assert_eq!(rd(&mut t, LOC_STS) & 1, 1);
+        assert_ne!(rd(&mut t, LOC_STATE) & 2, 0);
+        t.write(CTRL_REQ, &1u32.to_le_bytes());
+        assert_eq!(rd(&mut t, CTRL_STS) & 2, 0);
+        // TPM2_GetRandom(8).
+        let cmd = [0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x7b, 0, 8];
+        t.write(DATA, &cmd);
+        t.write(CTRL_START, &1u32.to_le_bytes());
+        assert_eq!(rd(&mut t, CTRL_START), 0);
+        let mut resp = [0u8; 12];
+        t.read(DATA, &mut resp);
+        assert_eq!(&resp[10..], &[0xaa, 0xbb]);
+        t.write(CTRL_REQ, &2u32.to_le_bytes());
+        assert_ne!(rd(&mut t, CTRL_STS) & 2, 0);
+    }
+
+    #[test]
+    fn malformed_command_fails_cleanly() {
+        let mut t = TpmCrb::new(Box::new(Echo(vec![])));
+        t.write(DATA, &[0x80, 0x01, 0xff, 0xff, 0xff, 0xff]);
+        t.write(CTRL_START, &1u32.to_le_bytes());
+        let mut resp = [0u8; 10];
+        t.read(DATA, &mut resp);
+        assert_eq!(u32::from_be_bytes(resp[6..10].try_into().unwrap()), TPM_RC_FAILURE);
+    }
+
+    /// Against a real swtpm, when the host has one.
+    #[test]
+    fn real_swtpm_get_random() {
+        if Command::new("swtpm").arg("--version").output().is_err() {
+            eprintln!("swtpm not installed; skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Swtpm::spawn(dir.path()).unwrap();
+        let r = s.execute(&[0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x7b, 0, 8]);
+        assert_eq!(&r[6..10], &[0, 0, 0, 0], "response {r:02x?}");
+        assert_eq!(r.len(), 10 + 2 + 8);
+        // Firmware's TPM2_Startup(CLEAR) gets TPM_RC_INITIALIZE, which it accepts.
+        let r = s.execute(&[0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x44, 0, 0]);
+        assert_eq!(&r[6..10], &[0, 0, 1, 0]);
+        // Restarting on the same state works (the lock is released).
+        drop(s);
+        let mut s = Swtpm::spawn(dir.path()).unwrap();
+        let r = s.execute(&[0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x7b, 0, 8]);
+        assert_eq!(&r[6..10], &[0, 0, 0, 0]);
+    }
+}

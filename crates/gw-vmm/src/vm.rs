@@ -17,6 +17,7 @@ use crate::devices::legacy::{spawn_rtc_timer, Cmos, HostClock, IrqTrigger, Seria
 use crate::devices::ps2::I8042;
 use crate::devices::fw_cfg::{self, DebugCon, FwCfg};
 use crate::devices::pci::ahci::{Ahci, Drive};
+use crate::devices::tpm::{Swtpm, TpmCrb};
 use crate::devices::pci::piix::{IsaBridge, PmFunction};
 use crate::devices::pci::virtio::VirtioPci;
 use crate::devices::pci::PciRoot;
@@ -64,6 +65,8 @@ pub struct VmConfig {
     /// Put the disks on an AHCI SATA controller (DVD drives become ATAPI)
     /// instead of virtio. Windows can install to these with no extra drivers.
     pub sata: bool,
+    /// A TPM 2.0 (swtpm) keeping its state in this folder.
+    pub tpm: Option<PathBuf>,
     /// Add a display. `Some(None)`: a display nobody is watching;
     /// `Some(Some(path))`: share its framebuffer through that file.
     pub display: Option<Option<PathBuf>>,
@@ -83,6 +86,7 @@ impl Default for VmConfig {
             display: None,
             hyperv: false,
             sata: false,
+            tpm: None,
         }
     }
 }
@@ -252,7 +256,7 @@ impl Vm {
         }
 
         let window = pci_window(mem_bytes);
-        let blobs = acpi::build_blobs(config.vcpus, PCI_SLOTS, window);
+        let blobs = acpi::build_blobs(config.vcpus, PCI_SLOTS, window, config.tpm.is_some());
         let mut roms = vec![];
         let mut fw_cfg = None;
         let entry = match &config.firmware {
@@ -403,6 +407,12 @@ impl Vm {
             log::info!("{} {} on PCI 00:{slot:02x}.0", if disk.cdrom { "CD" } else { "disk" }, disk.path.display());
         }
         io_bus.insert(Arc::new(Mutex::new(root)), PCI_CONFIG_PORT as u64, 8).map_err(dev_err)?;
+
+        if let Some(dir) = &config.tpm {
+            let swtpm = Swtpm::spawn(dir).map_err(|e| Error::Io("starting the TPM (swtpm)", e))?;
+            let tpm = Arc::new(Mutex::new(TpmCrb::new(Box::new(swtpm))));
+            mmio_bus.insert(tpm, TPM_CRB_BASE, TPM_CRB_SIZE).map_err(dev_err)?;
+        }
 
         // vCPUs.
         let supported = kvm.get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES).map_err(Error::Kvm)?;

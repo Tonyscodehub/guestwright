@@ -61,6 +61,9 @@ struct RunArgs {
     /// Attach the disks to an AHCI SATA controller (/dev/sda…) instead of virtio.
     #[arg(long)]
     sata: bool,
+    /// Add a TPM 2.0 (needs swtpm), keeping its state in this folder.
+    #[arg(long, value_name = "FOLDER")]
+    tpm_state: Option<PathBuf>,
 }
 
 /// Exit status meaning "the guest rebooted": the manager restarts the VM.
@@ -93,6 +96,8 @@ fn config_from_def(dir: &std::path::Path) -> anyhow::Result<VmConfig> {
         mem_mib: def.memory_mib,
         vcpus: def.cpus,
         hyperv: def.guest_os.is_windows(),
+        // The TPM's state stays with the VM.
+        tpm: def.tpm.then(|| dir.join("tpm")),
         ..Default::default()
     };
     match def.boot {
@@ -146,6 +151,7 @@ fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
             display: None,
             hyperv: false,
             sata: args.sata,
+            tpm: args.tpm_state,
         },
     };
 

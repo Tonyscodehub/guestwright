@@ -118,7 +118,7 @@ pub fn madt(num_cpus: u8) -> Vec<u8> {
 }
 
 /// The DSDT: PCI host bridge, legacy devices, and the S5 sleep state.
-pub fn dsdt(pci_slots: u8, window: (u64, u64)) -> Vec<u8> {
+pub fn dsdt(pci_slots: u8, window: (u64, u64), tpm: bool) -> Vec<u8> {
     // PCI host bridge.
     let hid = EisaId("PNP0A03");
     let zero = Int(0);
@@ -183,7 +183,23 @@ pub fn dsdt(pci_slots: u8, window: (u64, u64)) -> Vec<u8> {
     let m_crs = Name(Path("_CRS"), &mouse_crs);
     let ps2m = Device(Path("PS2M"), vec![&m_hid, &m_crs]);
 
-    let sb = Scope(Path("\\_SB"), vec![&pci0, &com1, &rtc, &ps2k, &ps2m]);
+    // TPM 2.0, command/response buffer interface.
+    let tpm_hid = Str("MSFT0101");
+    let sta = Int(0x0f);
+    let tpm_crs = ResourceTemplate(vec![Resource::Memory32Fixed {
+        base: TPM_CRB_BASE as u32,
+        len: TPM_CRB_SIZE as u32,
+    }]);
+    let t_hid = Name(Path("_HID"), &tpm_hid);
+    let t_sta = Name(Path("_STA"), &sta);
+    let t_crs = Name(Path("_CRS"), &tpm_crs);
+    let tpm0 = Device(Path("TPM0"), vec![&t_hid, &t_sta, &t_crs]);
+
+    let mut devices: Vec<&dyn Aml> = vec![&pci0, &com1, &rtc, &ps2k, &ps2m];
+    if tpm {
+        devices.push(&tpm0);
+    }
+    let sb = Scope(Path("\\_SB"), devices);
 
     // \_S5: SLP_TYP for soft-off.
     let s5v = Int(SLP_TYP_S5 as u64);
@@ -193,6 +209,17 @@ pub fn dsdt(pci_slots: u8, window: (u64, u64)) -> Vec<u8> {
     let mut body = sb.aml_bytes();
     s5.to_aml(&mut body);
     table(b"DSDT", 2, &body)
+}
+
+/// TPM2 table (revision 4) for a CRB interface: start method 7.
+pub fn tpm2() -> Vec<u8> {
+    let mut b = vec![];
+    b.extend_from_slice(&0u16.to_le_bytes()); // client platform
+    b.extend_from_slice(&0u16.to_le_bytes());
+    b.extend_from_slice(&(TPM_CRB_BASE + 0x40).to_le_bytes()); // control area
+    b.extend_from_slice(&7u32.to_le_bytes()); // command response buffer
+    b.extend_from_slice(&[0u8; 12]);
+    table(b"TPM2", 4, &b)
 }
 
 pub fn xsdt(entries: &[u64]) -> Vec<u8> {
@@ -260,7 +287,7 @@ pub struct Blobs {
     pub checksums: Vec<Checksum>,
 }
 
-pub fn build_blobs(num_cpus: u8, pci_slots: u8, window: (u64, u64)) -> Blobs {
+pub fn build_blobs(num_cpus: u8, pci_slots: u8, window: (u64, u64), tpm: bool) -> Blobs {
     let mut tables: Vec<u8> = vec![];
     let mut pointers = vec![];
     let mut checksums = vec![];
@@ -278,14 +305,18 @@ pub fn build_blobs(num_cpus: u8, pci_slots: u8, window: (u64, u64)) -> Blobs {
     };
 
     let facs = place(&mut tables, facs(), 64, false);
-    let dsdt = place(&mut tables, dsdt(pci_slots, window), 16, true);
+    let dsdt = place(&mut tables, dsdt(pci_slots, window, tpm), 16, true);
     let fadt = place(&mut tables, fadt(dsdt as u64, facs as u64), 16, true);
     for (field, size) in [(36, 4), (40, 4), (132, 8), (140, 8)] {
         pointers.push(Pointer { blob: Blob::Tables, offset: fadt + field, size });
     }
     let madt = place(&mut tables, madt(num_cpus), 16, true);
-    let xsdt = place(&mut tables, xsdt(&[fadt as u64, madt as u64]), 16, true);
-    for i in 0..2 {
+    let mut entries = vec![fadt as u64, madt as u64];
+    if tpm {
+        entries.push(place(&mut tables, tpm2(), 16, true) as u64);
+    }
+    let xsdt = place(&mut tables, xsdt(&entries), 16, true);
+    for i in 0..entries.len() {
         pointers.push(Pointer { blob: Blob::Tables, offset: xsdt + 36 + 8 * i, size: 8 });
     }
 
@@ -412,7 +443,7 @@ mod tests {
     /// Lay the relocated blobs out as they'd be in memory: RSDP at `base`,
     /// tables at `base + 64`.
     fn laid_out(base: u64) -> Vec<u8> {
-        let (rsdp, tables) = build_blobs(4, 8, WIN).relocate(base + 64);
+        let (rsdp, tables) = build_blobs(4, 8, WIN, true).relocate(base + 64);
         let mut blob = vec![0u8; 64];
         blob[..36].copy_from_slice(&rsdp);
         blob.extend(tables);
@@ -447,7 +478,10 @@ mod tests {
 
         let xsdt = table_at(xsdt_addr, b"XSDT");
         let entries: Vec<u64> = xsdt[36..].chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
+        let tpm = table_at(entries[2], b"TPM2");
+        assert_eq!(tpm.len(), 64);
+        assert_eq!(u32::from_le_bytes(tpm[48..52].try_into().unwrap()), 7);
 
         let fadt = table_at(entries[0], b"FACP");
         assert_eq!(fadt.len(), 276);
@@ -473,7 +507,7 @@ mod tests {
 
     #[test]
     fn loader_commands_are_well_formed() {
-        let b = build_blobs(2, 8, WIN);
+        let b = build_blobs(2, 8, WIN, true);
         let cmds = b.loader_commands();
         assert_eq!(cmds.len() % 128, 0);
         let n = cmds.len() / 128;
@@ -495,7 +529,7 @@ mod tests {
 
     #[test]
     fn dsdt_window_follows_argument() {
-        let d = dsdt(8, (0xa000_0000, 0xfec0_0000));
+        let d = dsdt(8, (0xa000_0000, 0xfec0_0000), false);
         let needle = 0xa000_0000u32.to_le_bytes();
         assert!(d.windows(4).any(|w| w == needle));
     }
@@ -593,7 +627,7 @@ mod tests {
 
     #[test]
     fn dsdt_parses_cleanly() {
-        let d = dsdt(PCI_SLOTS, WIN);
+        let d = dsdt(PCI_SLOTS, WIN, true);
         let mut seen = vec![];
         walk_terms(&d[36..], 0, &mut seen);
         for n in ["_SB_", "PCI0", "_HID", "_CRS", "_PRT", "COM1", "RTC_", "PS2K", "PS2M", "_S5_"] {
@@ -615,7 +649,7 @@ mod tests {
 
     #[test]
     fn prt_has_one_entry_per_slot() {
-        let d = dsdt(8, WIN);
+        let d = dsdt(8, WIN, false);
         // Each _PRT entry starts with a DWord address 0xSSSSFFFF.
         let count = (1..8u32)
             .filter(|s| {

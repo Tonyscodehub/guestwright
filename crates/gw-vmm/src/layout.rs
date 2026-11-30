@@ -123,6 +123,10 @@ pub fn e820_map(mem_bytes: u64) -> Vec<(u64, u64, u32)> {
     map
 }
 
+/// TPM 2.0 command/response buffer interface: five 4 KiB locality pages.
+pub const TPM_CRB_BASE: u64 = 0xfed4_0000;
+pub const TPM_CRB_SIZE: u64 = 0x5000;
+
 #[cfg(test)]
 mod tests {
     use super::*;
