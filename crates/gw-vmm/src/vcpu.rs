@@ -25,7 +25,7 @@ impl ExitStats {
 
     fn summary(&mut self) -> String {
         let mut v: Vec<_> = self.counts.drain().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
         let top: Vec<String> = v.iter().take(4).map(|((k, a), n)| format!("{k} {a:#x} ×{n}")).collect();
         let s = format!("{} exits{}{}", self.total, if top.is_empty() { "" } else { ": " }, top.join(", "));
         self.total = 0;
