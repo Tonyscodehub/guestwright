@@ -16,6 +16,7 @@ enum Page {
     Processor,
     Disks,
     Name,
+    AutoStart,
 }
 
 const HARDWARE: [(Page, &str); 5] = [
@@ -127,6 +128,9 @@ impl Settings {
                         if ui.selectable_label(self.page == Page::Name, "✏  Name and notes").clicked() {
                             self.page = Page::Name;
                         }
+                        if ui.selectable_label(self.page == Page::AutoStart, "⏵  Automatic start").clicked() {
+                            self.page = Page::AutoStart;
+                        }
                     });
                     ui.separator();
                     ui.vertical(|ui| {
@@ -186,6 +190,11 @@ impl Settings {
                     ui.colored_label(ui.visuals().warn_fg_color, "Windows 11 requires a TPM.");
                 }
                 ui.add_space(6.0);
+                forms::note(
+                    ui,
+                    "Secure Boot uses Microsoft's keys, so Windows and most Linux distributions start as normal. \
+                     Switching it on or off resets the VM's UEFI settings (such as the boot order) the next time it starts.",
+                );
                 forms::note(ui, "The TPM is provided by swtpm on the host and its state is kept in the VM's folder.");
             }
             Page::Memory => {
@@ -197,6 +206,16 @@ impl Settings {
                 forms::processors(ui, &mut self.edit.cpus);
             }
             Page::Disks => self.disks_ui(ui),
+            Page::AutoStart => {
+                forms::heading(ui, "Automatic start", "");
+                ui.checkbox(&mut self.edit.start_with_desktop, "Start this VM when I log in");
+                ui.add_space(4.0);
+                ui.label(
+                    "It starts in the background, out of sight, so its apps open quickly and its \
+                     list of apps stays up to date. You can also turn this on or off from the VM's \
+                     right-click menu while it's running.",
+                );
+            }
             Page::Name => {
                 forms::heading(ui, "Name and notes", "");
                 ui.label("Name:");

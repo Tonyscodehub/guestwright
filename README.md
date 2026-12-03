@@ -2,7 +2,7 @@
 
 A Rust hypervisor for Linux desktops, built on KVM. The goal: run Windows and Linux guests out of the box, with Windows applications appearing seamlessly on the Linux desktop and one clipboard shared between everything.
 
-**Status: phase 2, step 3.** The VMM boots a Linux kernel directly, or UEFI firmware (OVMF, in preview), with ACPI (clean power-off, reboot, and power button), a PCI bus, virtio disks (direct boot) or a SATA controller with a DVD drive (UEFI), a display, PS/2 keyboard and mouse, and a serial console. Guestwright Manager is the desktop console for creating and running VMs. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and the roadmap.
+**Status: 1.0.** Guestwright runs Windows 11 and Linux VMs on KVM, and shows Windows apps as windows of their own on your Linux desktop (seamless mode), opened from your app menu or by double-clicking files. The VMM boots a Linux kernel directly, or UEFI firmware (OVMF) with Secure Boot's SMM, with ACPI (clean power-off, reboot, and power button), a PCI bus, virtio disks (direct boot) or a SATA controller with DVD drives (UEFI), a display, PS/2 keyboard and mouse, a USB tablet, a TPM 2.0, an Intel e1000 network card (through passt), and a serial console. Windows needs no VirtIO drivers: just Guestwright's own Guest Tools. Guestwright Manager is the desktop console for creating and running VMs, and a small background service with a tray icon looks after them day to day. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and the roadmap.
 
 ## Install
 
@@ -10,7 +10,17 @@ A Rust hypervisor for Linux desktops, built on KVM. The goal: run Windows and Li
 ./install.sh
 ```
 
-This copies `guestwright` and `guestwright-manager` to `~/.local/bin` and adds **Guestwright Manager** to your app launcher. No sudo needed.
+This copies `guestwright` and `guestwright-manager` to `~/.local/bin`, adds **Guestwright Manager** to your app launcher, and starts the Guestwright background service (and sets it to start when you log in). No sudo needed.
+
+## Day to day
+
+You don't need the Manager open to use your VMs' apps. A small background service (`guestwright-manager --session`, with a tray icon) starts when you log in. It:
+
+- starts the VMs set to **Start when I log in** (in a VM's right-click menu, its Settings ▸ *Automatic start*, or the tray), out of sight, so their apps open quickly and their app lists stay up to date;
+- opens apps from your Linux app menu, starting their VM first if need be (a notification says the app is waiting for Windows, and goes once it opens);
+- shows each Windows app window as a window of its own on your desktop, and keeps their launchers up to date.
+
+The tray icon opens the Manager, starts and shuts down VMs, and shows a Windows VM's desktop (to sign in, or install or update software). VMs with a screen run on their own: closing the Manager leaves them running, and opening it again picks them up. If Windows needs you to sign in when you open an app, its screen opens for that and closes again once you have. The service logs to `session.log` in the VM library (`~/.local/share/guestwright/vms`), and notes what it does with each VM in that VM's own `vm.log` too.
 
 ## Guestwright Manager
 
@@ -25,11 +35,27 @@ A management console in the style of Hyper-V Manager:
 
 VMs live in `~/.local/share/guestwright/vms`, one folder per VM with a readable `vm.toml`. Use `guestwright-manager --library <folder>` to point it somewhere else.
 
-**Shut Down** presses the guest's ACPI power button, so a full Linux install shuts down cleanly; **Turn Off** pulls the plug. When a guest reboots itself, the Manager restarts it and keeps the previous output on screen.
+**Shut Down** presses the guest's ACPI power button, so a full Linux install shuts down cleanly; **Turn Off** pulls the plug. When a guest reboots itself, it starts again straight away (for serial-only VMs, the Manager restarts it and keeps the previous output on screen).
 
-**UEFI VMs (preview):** Windows VMs, or any VM set to UEFI, boot the OVMF firmware (`sudo apt install ovmf`) with a screen, PS/2 keyboard and mouse. **Connect** shows the screen; click it to send the keyboard and mouse to the guest, and press **Ctrl+Alt** to get the mouse back. The toolbar has Ctrl+Alt+Del and a Windows key, and you can switch to the serial console or the log. An install ISO is attached as a bootable CD. The NVMe disk, a CD drive Windows Setup can read, and the TPM are the next step. Each VM keeps its own UEFI variable store, `uefi-vars.fd`, in its folder. For now, variables reset when the VM powers off.
+**UEFI VMs (preview):** Windows VMs, or any VM set to UEFI, boot the OVMF firmware (`sudo apt install ovmf`) with a screen, keyboard, mouse, and USB tablet. **Connect** shows the screen. Once the guest's USB driver is running (Windows Setup onwards), the pointer simply follows your mouse with nothing captured; click the screen to type into it, and press **Ctrl+Alt+G** if you want the mouse captured anyway. Before then, clicking the screen captures the mouse and **Ctrl+Alt** lets it go. The toolbar has Ctrl+Alt+Del, a Windows key, and *Type text…*, and you can switch to the serial console or the log. An install ISO is attached as a DVD on a SATA controller, there's a TPM 2.0 (`sudo apt install swtpm`), and the network card (an Intel e1000, which Windows and Linux have drivers for) reaches the outside world through passt (`sudo apt install passt`): the guest gets an address by DHCP and needs no set-up. Each VM keeps its own UEFI settings (boot entries, Secure Boot keys) in `uefi-vars.fd` in its folder. Secure Boot is on by default for Windows, using Microsoft's keys.
 
-Closing the Manager turns off its running VMs (it asks first).
+**Guest Tools (Windows):** Windows VMs get a second DVD drive with Guestwright Tools. Double-click *Install Guestwright Tools.exe* there once; from then on the clipboard (text) is shared between Windows and your Linux desktop. `GUESTWRIGHT_CLIPBOARD=0` turns sharing off.
+
+**Your files in Windows:** *File ▸ Share Files with VMs…* shares your Linux files with Windows through Samba, reachable only by this computer and its VMs. Choose **Home folder only** (drive L:; the safer choice – Windows apps can't reach anything else) or **Home folder and everything else** (a second drive, M:, with everything your Linux account can reach – other drives, your NAS, USB sticks – so `/mnt/nas/data1/a.xlsx` is `M:\mnt\nas\data1\a.xlsx`; any Windows app can then read and change those files too). Both letters can be changed there, and switching between the two takes effect in running VMs straight away; a letter you've mapped yourself in Windows is left alone. Windows sees only what your Linux account can. Setting up asks for your password once, to change Samba's settings; the shares have their own random password, kept in `~/.config/guestwright/fileshare.toml` (readable only by you). Guest Tools map the drives at sign-in, and files opened from Linux open in place. Needs Samba (`sudo apt install samba`).
+
+**Windows apps as Linux windows (seamless mode):** publish apps with *Apps…*, then start one from your Linux app menu. The VM starts in the background if it isn't running, and each window of the app opens as a window of its own on your desktop – no VM screen. Resize one and the Windows app follows as you drag; maximise or resize it in Windows and the window here follows. If Windows is waiting for you to sign in, the VM's screen opens for that and closes again once the Guest Tools start (set Windows to sign in automatically to skip it). Opening the VM's own window (*Connect*, or *Show Windows desktop* in the tray) switches back to the full Windows desktop; closing it returns to seamless windows. `GUESTWRIGHT_SEAMLESS=0` turns seamless mode off.
+
+**Window pictures:** in seamless mode the Guest Tools capture each app window's own picture (Windows sees a window whole even where others cover it), so overlapping windows never show through each other. The pictures come over the fast link as the parts that changed, compressed. No driver is needed. (Windows VMs also get a shared-memory device, IVSHMEM as in QEMU: if a signed IVSHMEM driver is ever installed in Windows, pictures go through that instead. `GUESTWRIGHT_SHM=0` leaves the device out.) Without the fast link, windows are cut from the VM's screen as before.
+
+**Fast link:** with networking on, the Guest Tools talk to Guestwright over a TCP connection through the VM's network (the serial port just hands over a one-time token), so window lists, the clipboard and app lists arrive in an instant. `GUESTWRIGHT_FASTLINK=0` keeps everything on the serial port.
+
+**File types:** publishing an app gives it its usual file types straight away – Excel opens .xlsx, .xls, and .xlsm files on a double-click, Word .docx and .doc, and so on (not .txt, .csv, .pdf, or .rtf, which usually belong to Linux apps). *File Types…* (in a Windows VM's actions) changes any of that or adds others; a type you take off there stays off. Others are offered under *Open With*. Needs file sharing (below).
+
+**DVD drives:** the 💿 DVD menu in a VM's window ejects a disc or puts an ISO in, while the VM runs. Changes to the VM's own drive are kept for its next start.
+
+**Windows apps on the Linux desktop:** with Guest Tools installed, the VM reports its Start apps. In the Manager, choose the VM and **Apps…**, then tick the apps you want: each gets a launcher (with its Windows icon) in your Linux app grid. Opening one starts the VM if it isn't running and opens the app in a window of its own.
+
+Closing the Manager leaves VMs with a screen running in the background (shut them down from the Manager or the tray). Serial-only VMs run inside the Manager, which turns them off when it closes (it asks first).
 
 ## Requirements
 

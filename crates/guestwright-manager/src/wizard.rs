@@ -88,6 +88,7 @@ impl Wizard {
             tpm: self.os == GuestOs::Windows11,
             notes: String::new(),
             created: 0,
+            start_with_desktop: false,
         };
         let new_disk = (self.disk == DiskChoice::New).then_some(self.disk_gib);
         (def, new_disk)
@@ -189,7 +190,7 @@ impl Wizard {
                 }
                 ui.add_space(10.0);
                 if self.os.is_windows() {
-                    forms::note(ui, "Windows VMs get UEFI firmware, an NVMe disk Windows can install to without extra drivers, and (for Windows 11) a TPM 2.0 and Secure Boot.");
+                    forms::note(ui, "Windows VMs get UEFI firmware with Secure Boot, a SATA disk and DVD, a network card, and a USB tablet, all with drivers built into Windows, and (for Windows 11) a TPM 2.0.");
                 }
             }
             1 => {

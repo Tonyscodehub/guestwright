@@ -5,7 +5,9 @@
 //! virtio-pci now and NVMe and display devices in phase 2.
 
 pub mod ahci;
+pub mod e1000;
 pub mod piix;
+pub mod q35;
 pub mod virtio;
 
 use std::sync::{Arc, Mutex, RwLock};
@@ -22,6 +24,8 @@ pub struct ConfigSpace {
     regs: [u32; 64],
     wmask: [u32; 64],
     bar_sizes: [u32; 6],
+    /// Which BARs are I/O space rather than memory.
+    io_bars: [bool; 6],
     last_cap: Option<usize>,
     next_cap: usize,
 }
@@ -37,7 +41,14 @@ impl ConfigSpace {
         wmask[1] = 0x0000_0547;
         // Cache line size and latency timer are scratch registers.
         wmask[3] = 0x0000_ffff;
-        Self { regs, wmask, bar_sizes: [0; 6], last_cap: None, next_cap: FIRST_CAP }
+        Self {
+            regs,
+            wmask,
+            bar_sizes: [0; 6],
+            io_bars: [false; 6],
+            last_cap: None,
+            next_cap: FIRST_CAP,
+        }
     }
 
     /// A 32-bit non-prefetchable memory BAR. `size` must be a power of two ≥ 16.
@@ -47,12 +58,43 @@ impl ConfigSpace {
         self.wmask[4 + index] = !(size - 1) & !0xf;
     }
 
+    /// An I/O space BAR (16-bit ports). `size` must be a power of two ≥ 4.
+    pub fn add_io_bar(&mut self, index: usize, size: u32) {
+        assert!(size.is_power_of_two() && size >= 4 && index < 6);
+        self.bar_sizes[index] = size;
+        self.io_bars[index] = true;
+        self.regs[4 + index] = 1;
+        self.wmask[4 + index] = !(size - 1) & 0xfffc;
+    }
+
+    /// All BARs: (index, size).
     pub fn bars(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
-        self.bar_sizes.iter().enumerate().filter(|(_, s)| **s != 0).map(|(i, s)| (i, *s))
+        self.bar_sizes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| **s != 0)
+            .map(|(i, s)| (i, *s))
+    }
+
+    pub fn mem_bars(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.bars().filter(|(i, _)| !self.io_bars[*i])
+    }
+
+    pub fn io_bars(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.bars().filter(|(i, _)| self.io_bars[*i])
+    }
+
+    pub fn is_io_bar(&self, index: usize) -> bool {
+        self.io_bars[index]
     }
 
     pub fn bar_address(&self, index: usize) -> u64 {
-        (self.regs[4 + index] & !0xf) as u64
+        let mask = if self.io_bars[index] { !0x3 } else { !0xf };
+        (self.regs[4 + index] & mask) as u64
+    }
+
+    pub fn io_enabled(&self) -> bool {
+        self.regs[1] & 0x1 != 0
     }
 
     /// A 32-bit prefetchable memory BAR (framebuffers).
@@ -62,8 +104,9 @@ impl ConfigSpace {
     }
 
     pub fn set_bar_address(&mut self, index: usize, addr: u64) {
-        // The low four bits are type flags, not address.
-        self.regs[4 + index] = ((addr as u32) & !0xf) | (self.regs[4 + index] & 0xf);
+        // The low bits are type flags, not address.
+        let flags = if self.io_bars[index] { 0x3 } else { 0xf };
+        self.regs[4 + index] = ((addr as u32) & !flags) | (self.regs[4 + index] & flags);
     }
 
     /// INTA#, and the interrupt line value firmware would have written.
@@ -91,7 +134,10 @@ impl ConfigSpace {
     /// in). Returns its offset.
     pub fn add_capability(&mut self, bytes: &[u8]) -> usize {
         let off = self.next_cap;
-        assert!(off + bytes.len() <= 256, "capabilities overflow config space");
+        assert!(
+            off + bytes.len() <= 256,
+            "capabilities overflow config space"
+        );
         for (i, b) in bytes.iter().enumerate() {
             self.set_byte(off + i, *b);
         }
@@ -117,6 +163,11 @@ impl ConfigSpace {
         self.regs.get(reg).copied().unwrap_or(0)
     }
 
+    /// Which bits of dword `reg` the guest may change.
+    pub fn wmask(&self, reg: usize) -> u32 {
+        self.wmask.get(reg).copied().unwrap_or(0)
+    }
+
     /// Write `data` at byte `offset` within dword `reg`. Returns the BAR
     /// index if a BAR's address changed.
     pub fn write(&mut self, reg: usize, offset: usize, data: &[u8]) -> Option<usize> {
@@ -136,7 +187,10 @@ impl ConfigSpace {
         }
         let mask = self.wmask[reg] & touched;
         self.regs[reg] = (old & !mask) | (val & mask);
-        (4..10).contains(&reg).then(|| reg - 4).filter(|_| self.regs[reg] != old)
+        (4..10)
+            .contains(&reg)
+            .then(|| reg - 4)
+            .filter(|_| self.regs[reg] != old)
     }
 }
 
@@ -160,7 +214,9 @@ pub struct HostBridge {
 
 impl HostBridge {
     pub fn new() -> Self {
-        Self { config: ConfigSpace::new(0x8086, 0x1237, 0x06_0000, 0x02, (0x1af4, 0x1100)) }
+        Self {
+            config: ConfigSpace::new(0x8086, 0x1237, 0x06_0000, 0x02, (0x1af4, 0x1100)),
+        }
     }
 }
 
@@ -201,7 +257,7 @@ impl MemDecoder {
             if !c.memory_enabled() {
                 continue;
             }
-            for (bar, size) in c.bars() {
+            for (bar, size) in c.mem_bars() {
                 let start = c.bar_address(bar);
                 if start != 0 && addr >= start && addr < start + size as u64 {
                     return Some((f.clone(), bar, addr - start));
@@ -226,6 +282,50 @@ impl BusDevice for MemDecoder {
     }
 }
 
+/// Decodes the PCI I/O port window the same way MemDecoder does memory.
+struct IoDecoder {
+    functions: Arc<RwLock<Vec<SharedPci>>>,
+    base: u64,
+}
+
+impl IoDecoder {
+    fn find(&self, port: u64) -> Option<(SharedPci, usize, u64)> {
+        let fns = self.functions.read().unwrap();
+        for f in fns.iter() {
+            let d = f.lock().unwrap();
+            let c = d.config();
+            if !c.io_enabled() {
+                continue;
+            }
+            for (bar, size) in c.io_bars() {
+                let start = c.bar_address(bar);
+                if start != 0 && port >= start && port < start + size as u64 {
+                    return Some((f.clone(), bar, port - start));
+                }
+            }
+        }
+        None
+    }
+}
+
+impl BusDevice for IoDecoder {
+    fn read(&mut self, offset: u64, data: &mut [u8]) {
+        match self.find(self.base + offset) {
+            Some((dev, bar, off)) => dev.lock().unwrap().bar_read(bar, off, data),
+            None => data.fill(0xff),
+        }
+    }
+    fn write(&mut self, offset: u64, data: &[u8]) {
+        if let Some((dev, bar, off)) = self.find(self.base + offset) {
+            dev.lock().unwrap().bar_write(bar, off, data);
+        }
+    }
+}
+
+/// Where PCI I/O BARs go: OVMF uses 0xC000 up on a PC and 0x6000 up on
+/// Q35; this covers both.
+pub const PCI_IO_WINDOW: (u64, u64) = (0x6000, 0x10000);
+
 /// Bus 0 behind ports 0xCF8–0xCFF. Also owns the reset control register at 0xCF9.
 pub struct PciRoot {
     address: u32,
@@ -233,6 +333,7 @@ pub struct PciRoot {
     functions: Arc<RwLock<Vec<SharedPci>>>,
     window: (u64, u64),
     next_mmio: u64,
+    next_io: u64,
     control: Arc<VmControl>,
 }
 
@@ -249,20 +350,57 @@ pub enum PciError {
 impl PciRoot {
     /// `window` is the 32-bit memory range BARs may live in; it's claimed on
     /// `mmio` as a whole.
-    pub fn new(mmio: Bus, slots: u8, window: (u64, u64), control: Arc<VmControl>) -> Result<Self, PciError> {
+    pub fn new(
+        mmio: Bus,
+        slots: u8,
+        window: (u64, u64),
+        control: Arc<VmControl>,
+    ) -> Result<Self, PciError> {
+        Self::with_host(
+            mmio,
+            slots,
+            window,
+            control,
+            Arc::new(Mutex::new(HostBridge::new())),
+        )
+    }
+
+    /// As `new`, with `host` at 00:00.0 (the Q35 MCH, say) instead of the 440FX.
+    pub fn with_host(
+        mmio: Bus,
+        slots: u8,
+        window: (u64, u64),
+        control: Arc<VmControl>,
+        host: SharedPci,
+    ) -> Result<Self, PciError> {
         let functions = Arc::new(RwLock::new(vec![]));
-        let decoder = Arc::new(Mutex::new(MemDecoder { functions: functions.clone(), base: window.0 }));
-        mmio.insert(decoder, window.0, window.1 - window.0).map_err(|e| PciError::Window(e.to_string()))?;
+        let decoder = Arc::new(Mutex::new(MemDecoder {
+            functions: functions.clone(),
+            base: window.0,
+        }));
+        mmio.insert(decoder, window.0, window.1 - window.0)
+            .map_err(|e| PciError::Window(e.to_string()))?;
         let mut root = Self {
             address: 0,
             slots: (0..slots).map(|_| Default::default()).collect(),
             functions,
             window,
             next_mmio: window.0,
+            next_io: PCI_IO_WINDOW.0,
             control,
         };
-        root.add(0, Arc::new(Mutex::new(HostBridge::new())))?;
+        root.add(0, host)?;
         Ok(root)
+    }
+
+    /// Claim the PCI I/O window on `io` for devices with I/O BARs.
+    pub fn attach_io(&self, io: &Bus) -> Result<(), PciError> {
+        let decoder = Arc::new(Mutex::new(IoDecoder {
+            functions: self.functions.clone(),
+            base: PCI_IO_WINDOW.0,
+        }));
+        io.insert(decoder, PCI_IO_WINDOW.0, PCI_IO_WINDOW.1 - PCI_IO_WINDOW.0)
+            .map_err(|e| PciError::Window(e.to_string()))
     }
 
     /// Plug `dev` into function 0 of `slot`. Returns its INTx GSI.
@@ -284,7 +422,16 @@ impl PciRoot {
         let gsi = pci_intx_gsi(slot);
         {
             let mut d = dev.lock().unwrap();
-            let bars: Vec<(usize, u32)> = d.config().bars().collect();
+            let io_bars: Vec<(usize, u32)> = d.config().io_bars().collect();
+            for (bar, size) in io_bars {
+                let base = self.next_io.next_multiple_of(size as u64);
+                if base + size as u64 > PCI_IO_WINDOW.1 {
+                    return Err(PciError::NoSpace);
+                }
+                self.next_io = base + size as u64;
+                d.config_mut().set_bar_address(bar, base);
+            }
+            let bars: Vec<(usize, u32)> = d.config().mem_bars().collect();
             for (bar, size) in bars {
                 let base = self.next_mmio.next_multiple_of(size as u64);
                 if base + size as u64 > self.window.1 {
@@ -297,7 +444,7 @@ impl PciRoot {
             if slot != 0 && d.config().bars().count() > 0 {
                 d.config_mut().set_interrupt(gsi as u8);
             }
-            // Firmware leaves memory decoding on.
+            // Firmware leaves I/O and memory decoding and bus mastering on.
             d.config_mut().write(1, 0, &[0x07]);
             // Let the device react to its initial placement (e.g. map a framebuffer).
             d.config_written(1);
@@ -306,6 +453,51 @@ impl PciRoot {
         self.functions.write().unwrap().push(dev.clone());
         self.slots[slot as usize][func as usize] = Some(dev);
         Ok(gsi)
+    }
+
+    fn function(&self, bus: u8, dev: u8, func: u8) -> Option<&SharedPci> {
+        if bus != 0 {
+            return None;
+        }
+        self.slots.get(dev as usize)?.get(func as usize)?.as_ref()
+    }
+
+    /// Read configuration space at byte `offset` of 00:`dev`.`func` (for
+    /// MMCONFIG; bytes past the 256 we have read as 0, so there are no
+    /// extended capabilities).
+    pub fn config_read(&self, bus: u8, dev: u8, func: u8, offset: usize, data: &mut [u8]) {
+        let Some(f) = self.function(bus, dev, func) else {
+            data.fill(0xff);
+            return;
+        };
+        let f = f.lock().unwrap();
+        for (i, b) in data.iter_mut().enumerate() {
+            let o = offset + i;
+            *b = if o < 256 {
+                (f.config().read(o / 4) >> (8 * (o % 4))) as u8
+            } else {
+                0
+            };
+        }
+    }
+
+    pub fn config_write(&self, bus: u8, dev: u8, func: u8, offset: usize, data: &[u8]) {
+        let Some(f) = self.function(bus, dev, func) else {
+            return;
+        };
+        if offset >= 256 {
+            return;
+        }
+        let mut f = f.lock().unwrap();
+        // Split at dword boundaries.
+        let mut done = 0;
+        while done < data.len() {
+            let o = offset + done;
+            let n = (4 - o % 4).min(data.len() - done);
+            let _ = f.config_mut().write(o / 4, o % 4, &data[done..done + n]);
+            f.config_written(o / 4);
+            done += n;
+        }
     }
 
     fn target(&self) -> Option<(usize, usize, usize)> {
@@ -323,12 +515,20 @@ impl PciRoot {
 impl BusDevice for PciRoot {
     fn read(&mut self, offset: u64, data: &mut [u8]) {
         match offset {
-            0..=3 if data.len() == 4 && offset == 0 => data.copy_from_slice(&self.address.to_le_bytes()),
+            0..=3 if data.len() == 4 && offset == 0 => {
+                data.copy_from_slice(&self.address.to_le_bytes())
+            }
             0..=3 => data.fill(0),
             _ => {
                 let off = (offset - 4) as usize;
                 let v = match self.target() {
-                    Some((dev, func, reg)) => self.slots[dev][func].as_ref().unwrap().lock().unwrap().config().read(reg),
+                    Some((dev, func, reg)) => self.slots[dev][func]
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .config()
+                        .read(reg),
                     None => 0xffff_ffff,
                 };
                 for (i, b) in data.iter_mut().enumerate() {
@@ -351,7 +551,9 @@ impl BusDevice for PciRoot {
             0..=3 => {}
             _ => {
                 let off = (offset - 4) as usize;
-                let Some((dev, func, reg)) = self.target() else { return };
+                let Some((dev, func, reg)) = self.target() else {
+                    return;
+                };
                 let mut d = self.slots[dev][func].as_ref().unwrap().lock().unwrap();
                 // BAR moves need nothing more: the decoder reads BARs live.
                 let _ = d.config_mut().write(reg, off, data);
@@ -388,7 +590,56 @@ mod tests {
     fn dummy() -> Arc<Mutex<Dummy>> {
         let mut config = ConfigSpace::new(0x1af4, 0x1042, 0x01_8000, 1, (0x1af4, 0x1100));
         config.add_mem_bar(0, 0x4000);
-        Arc::new(Mutex::new(Dummy { config, last_write: None }))
+        Arc::new(Mutex::new(Dummy {
+            config,
+            last_write: None,
+        }))
+    }
+
+    #[test]
+    fn io_bars_are_placed_and_decoded() {
+        let (mut root, _mmio, _control) = root();
+        let io = Bus::new();
+        // 00:01.2
+        let addr = |reg: u32| (0x8000_0000u32 | 1 << 11 | 2 << 8 | reg << 2).to_le_bytes();
+        let fn_read = |root: &mut PciRoot, reg: u32| {
+            root.write(0, &addr(reg));
+            let mut b = [0u8; 4];
+            root.read(4, &mut b);
+            u32::from_le_bytes(b)
+        };
+        let fn_write = |root: &mut PciRoot, reg: u32, v: u32| {
+            root.write(0, &addr(reg));
+            root.write(4, &v.to_le_bytes());
+        };
+        let mut config = ConfigSpace::new(0x8086, 0x7020, 0x0c_0300, 1, (0x1af4, 0x1100));
+        config.add_io_bar(4, 32);
+        let dev = Arc::new(Mutex::new(Dummy {
+            config,
+            last_write: None,
+        }));
+        root.add_function(1, 2, dev.clone()).unwrap();
+        root.attach_io(&io).unwrap();
+        // Placed at the bottom of the window, with the I/O flag kept.
+        let bar = fn_read(&mut root, 4 + 4);
+        assert_eq!(bar, PCI_IO_WINDOW.0 as u32 | 1);
+        // Sizing: all ones reads back the size mask and the flag.
+        fn_write(&mut root, 8, 0xffff_ffff);
+        assert_eq!(fn_read(&mut root, 8), 0xffe1);
+        // Firmware moves it; the decoder follows.
+        fn_write(&mut root, 8, 0xd020);
+        let mut b = [0u8; 1];
+        assert!(io.read(0xd025, &mut b));
+        assert_eq!(b[0], 4 << 4 | 5);
+        io.write(0xd02c, &[9]);
+        assert_eq!(dev.lock().unwrap().last_write, Some((4, 0xc, vec![9])));
+        // Outside the BAR: nothing there.
+        io.read(0xd040, &mut b);
+        assert_eq!(b[0], 0xff);
+        // I/O decoding off: gone.
+        fn_write(&mut root, 1, 0x0006);
+        io.read(0xd025, &mut b);
+        assert_eq!(b[0], 0xff);
     }
 
     fn cfg_read(root: &mut PciRoot, dev: u32, reg: u32) -> u32 {
@@ -408,7 +659,11 @@ mod tests {
     fn root() -> (PciRoot, Bus, Arc<VmControl>) {
         let mmio = Bus::new();
         let control = Arc::new(VmControl::new().unwrap());
-        (PciRoot::new(mmio.clone(), 8, WIN, control.clone()).unwrap(), mmio, control)
+        (
+            PciRoot::new(mmio.clone(), 8, WIN, control.clone()).unwrap(),
+            mmio,
+            control,
+        )
     }
 
     #[test]
@@ -526,10 +781,16 @@ mod tests {
     fn capability_chain() {
         let mut c = ConfigSpace::new(1, 2, 0, 0, (0, 0));
         let a = c.add_capability(&[0x09, 0, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let b = c.add_capability(&[0x09, 0, 20, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let b = c.add_capability(&[
+            0x09, 0, 20, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
         assert_eq!(c.read(13) & 0xff, a as u32);
         assert_ne!(c.read(1) & CAP_LIST, 0);
-        assert_eq!((c.read(a / 4) >> 8) & 0xff, b as u32, "first points to second");
+        assert_eq!(
+            (c.read(a / 4) >> 8) & 0xff,
+            b as u32,
+            "first points to second"
+        );
         assert_eq!((c.read(b / 4) >> 8) & 0xff, 0, "end of list");
     }
 

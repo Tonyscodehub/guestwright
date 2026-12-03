@@ -21,7 +21,9 @@ impl LevelIrq {
     }
 
     pub fn new(trigger: EventFd) -> Self {
-        Self { trigger: Some(trigger) }
+        Self {
+            trigger: Some(trigger),
+        }
     }
 
     /// Assert the line (KVM keeps it asserted until EOI).

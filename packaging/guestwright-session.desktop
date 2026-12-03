@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Guestwright
+Comment=Runs your VMs' apps in the background
+Exec=guestwright-manager --session
+Icon=guestwright
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-after=panel

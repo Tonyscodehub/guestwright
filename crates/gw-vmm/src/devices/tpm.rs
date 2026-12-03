@@ -124,7 +124,13 @@ impl TpmCrb {
             LOC_STS => self.granted as u32,
             INTF_ID => INTERFACE_ID,
             INTF_ID_HI => IBM_VID,
-            CTRL_STS => if self.idle { 0x2 } else { 0 },
+            CTRL_STS => {
+                if self.idle {
+                    0x2
+                } else {
+                    0
+                }
+            }
             INT_ENABLE => self.int_enable,
             CMD_SIZE | RSP_SIZE => BUF_SIZE as u32,
             CMD_LADDR | RSP_ADDR => data,
@@ -229,10 +235,17 @@ impl BusDevice for TpmCrb {
 fn stop_stale(pid_file: &Path, state_dir: &Path) {
     // The pid file, then any swtpm whose command line names this folder
     // (older builds didn't write a pid file).
-    let mut pids: Vec<i32> =
-        std::fs::read_to_string(pid_file).ok().and_then(|p| p.trim().parse().ok()).into_iter().collect();
+    let mut pids: Vec<i32> = std::fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|p| p.trim().parse().ok())
+        .into_iter()
+        .collect();
     if let Ok(procs) = std::fs::read_dir("/proc") {
-        pids.extend(procs.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()));
+        pids.extend(
+            procs
+                .flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()),
+        );
     }
     let wanted = format!("dir={}\0", state_dir.display());
     pids.sort_unstable();
@@ -240,7 +253,10 @@ fn stop_stale(pid_file: &Path, state_dir: &Path) {
     for pid in pids {
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         let cmdline = String::from_utf8_lossy(&cmdline);
-        let is_swtpm = cmdline.split('\0').next().is_some_and(|a| a == "swtpm" || a.ends_with("/swtpm"));
+        let is_swtpm = cmdline
+            .split('\0')
+            .next()
+            .is_some_and(|a| a == "swtpm" || a.ends_with("/swtpm"));
         if is_swtpm && cmdline.contains(&wanted) {
             stop_pid(pid);
         }
@@ -254,8 +270,11 @@ fn stop_pid(pid: i32) {
     }
     // Gone, or a zombie waiting for its parent to notice.
     let alive = || {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .is_ok_and(|s| s.rsplit(')').next().is_some_and(|rest| !rest.trim_start().starts_with('Z')))
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+            s.rsplit(')')
+                .next()
+                .is_some_and(|rest| !rest.trim_start().starts_with('Z'))
+        })
     };
     let deadline = Instant::now() + Duration::from_secs(3);
     while alive() && Instant::now() < deadline {
@@ -285,7 +304,11 @@ impl Swtpm {
         // it use files under $HOME and /tmp, but not $XDG_RUNTIME_DIR. Unix
         // socket paths are limited to 107 bytes, so long folders use /tmp.
         let pid = std::process::id();
-        let run = if state_dir.as_os_str().len() < 80 { state_dir.to_path_buf() } else { std::env::temp_dir() };
+        let run = if state_dir.as_os_str().len() < 80 {
+            state_dir.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
         let socket = run.join(format!("gw-tpm-{pid}.sock"));
         let ctrl = run.join(format!("gw-tpm-{pid}.ctrl"));
         let _ = std::fs::remove_file(&socket);
@@ -355,7 +378,10 @@ impl Swtpm {
                     }
                     if Instant::now() > deadline {
                         let _ = child.kill();
-                        return Err(std::io::Error::new(e.kind(), format!("swtpm didn't start: {e}")));
+                        return Err(std::io::Error::new(
+                            e.kind(),
+                            format!("swtpm didn't start: {e}"),
+                        ));
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -364,7 +390,12 @@ impl Swtpm {
         // Key generation can take a few seconds.
         stream.set_read_timeout(Some(Duration::from_secs(120)))?;
         log::info!("TPM 2.0: swtpm, state in {}", state_dir.display());
-        Ok(Self { child, stream, socket, ctrl })
+        Ok(Self {
+            child,
+            stream,
+            socket,
+            ctrl,
+        })
     }
 
     fn transact(&mut self, command: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -475,7 +506,10 @@ mod tests {
         t.write(CTRL_START, &1u32.to_le_bytes());
         let mut resp = [0u8; 10];
         t.read(DATA, &mut resp);
-        assert_eq!(u32::from_be_bytes(resp[6..10].try_into().unwrap()), TPM_RC_FAILURE);
+        assert_eq!(
+            u32::from_be_bytes(resp[6..10].try_into().unwrap()),
+            TPM_RC_FAILURE
+        );
     }
 
     /// The VMM spawns swtpm with SIGTERM blocked; it must still stop.
@@ -500,7 +534,10 @@ mod tests {
         })
         .join()
         .unwrap();
-        assert!(!Path::new(&format!("/proc/{s}")).exists(), "swtpm still running");
+        assert!(
+            !Path::new(&format!("/proc/{s}")).exists(),
+            "swtpm still running"
+        );
     }
 
     /// Against a real swtpm, when the host has one.

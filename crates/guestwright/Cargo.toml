@@ -13,3 +13,5 @@ gw-core = { path = "../gw-core" }
 gw-vmm = { path = "../gw-vmm" }
 libc = "0.2.191"
 log = "0.4.35"
+gw-seamless = { path = "../gw-seamless" }
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }

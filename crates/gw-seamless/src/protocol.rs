@@ -196,4 +196,118 @@ pub enum Message {
 
     Ping(u64),
     Pong(u64),
+
+    // ---- apps (added in protocol 1; new variants go at the end) ----
+    /// Host -> agent: send the list of Start apps.
+    ListApps,
+    /// Agent -> host: the Start apps.
+    Apps(Vec<AppInfo>),
+    /// Host -> agent: start an app (by its `AppInfo::id`), optionally with files.
+    LaunchApp { id: String, files: Vec<String> },
+    /// Agent -> host: something worth putting in the VM's log.
+    Log(String),
+    /// Host -> agent: map the host's file share as `drive` ("L:"). The
+    /// server is the guest's default gateway (passt sends that to the host).
+    MapShare { share: String, drive: String, user: String, password: String },
+    /// Host -> agent: seamless mode on (hide the taskbar, report windows
+    /// in `WindowList`) or off (put the desktop back).
+    SeamlessMode(bool),
+    /// Agent -> host: where every window on the guest's screen is, topmost
+    /// first, as of `time_us` on the agent's clock. Sent when that changes;
+    /// names come separately, in `WindowMeta`.
+    WindowList { time_us: u64, screen: Rect, foreground: Option<WindowId>, windows: Vec<WindowGeom> },
+    /// Agent -> host: the last `WindowList` still held at `time_us` (sent
+    /// each poll it didn't change), so the host knows how current it is.
+    WindowTick(u64),
+    /// Agent -> host: a window's names, when it first appears or they change.
+    WindowMeta { id: WindowId, title: String, app_id: String, exe: String },
+    /// Host -> agent (over serial): a faster channel is open. Connect over
+    /// TCP to the default gateway (passt passes it to the host) on `port`,
+    /// send the line `GW1 <token>`, then the same messages both ways,
+    /// framed as in `codec`.
+    FastLink { port: u16, token: String },
+    /// Agent -> host (fast link only): a window's picture, as the tiles
+    /// that changed since frame `base` (0: a whole picture). See `tiles`.
+    WindowTiles { id: WindowId, width: u32, height: u32, frame: u64, base: u64, tiles: Vec<Tile> },
+    /// Host -> agent: send that window's whole picture next (we missed a frame).
+    WindowRefresh { id: WindowId },
+    /// VMM -> Manager: the agent has gone (its fast link closed: signed
+    /// out, or shut down).
+    AgentGone,
+    /// Agent -> host, in seamless mode: the pointer's shape changed. The
+    /// guest's own pointer is hidden then (the host shows this one), except
+    /// for `Custom` shapes, which the guest still draws.
+    Cursor(CursorKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CursorKind {
+    Arrow,
+    Text,
+    Wait,
+    Progress,
+    Hand,
+    Crosshair,
+    ResizeNS,
+    ResizeEW,
+    ResizeNWSE,
+    ResizeNESW,
+    Move,
+    NotAllowed,
+    Help,
+    /// No pointer at all (an app hid it).
+    Hidden,
+    /// An app's own pointer: the guest draws it.
+    Custom,
+}
+
+/// Part of a window picture: BGRA pixels, LZ4-compressed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tile {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    pub lz4: Vec<u8>,
+}
+
+/// Where a window is, for seamless mode (its names go in `WindowMeta`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowGeom {
+    pub id: WindowId,
+    pub owner: Option<WindowId>,
+    pub kind: WindowKind,
+    pub state: WindowState,
+    pub frame: Rect,
+    pub client: Rect,
+}
+
+/// One window on the guest's screen, for seamless mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestWindow {
+    pub id: WindowId,
+    /// The window that owns it (dialogs, menus).
+    pub owner: Option<WindowId>,
+    pub kind: WindowKind,
+    pub state: WindowState,
+    pub title: String,
+    /// The AppUserModelID if the window has one, else empty.
+    pub app_id: String,
+    /// Full path of the program that owns it.
+    pub exe: String,
+    /// The visible frame, in guest screen pixels.
+    pub frame: Rect,
+    /// The client area (what the host shows), in guest screen pixels.
+    pub client: Rect,
+}
+
+/// An app the guest offers: a Start menu entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppInfo {
+    /// Stable identifier: on Windows the AppUserModelID (what
+    /// `shell:AppsFolder\<id>` launches).
+    pub id: String,
+    pub name: String,
+    /// The app's icon as a PNG (64×64 or so), if the agent got one.
+    pub icon_png: Vec<u8>,
 }

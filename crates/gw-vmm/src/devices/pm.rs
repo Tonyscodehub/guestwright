@@ -31,7 +31,14 @@ pub struct PowerManagement {
 
 impl PowerManagement {
     pub fn new(sci: Arc<LevelIrq>, control: Arc<VmControl>) -> Self {
-        Self { sts: 0, en: 0, cnt: SCI_EN, start: Instant::now(), sci, control }
+        Self {
+            sts: 0,
+            en: 0,
+            cnt: SCI_EN,
+            start: Instant::now(),
+            sci,
+            control,
+        }
     }
 
     /// Is the SCI line still wanted?
@@ -126,7 +133,10 @@ mod tests {
 
     fn pm() -> (PowerManagement, Arc<VmControl>) {
         let control = Arc::new(VmControl::new().unwrap());
-        (PowerManagement::new(Arc::new(LevelIrq::disconnected()), control.clone()), control)
+        (
+            PowerManagement::new(Arc::new(LevelIrq::disconnected()), control.clone()),
+            control,
+        )
     }
 
     fn rd16(p: &mut PowerManagement, off: u64) -> u16 {
@@ -187,7 +197,10 @@ mod tests {
         let mut b = [0u8; 4];
         p.read(8, &mut b);
         let (a, b) = (u32::from_le_bytes(a), u32::from_le_bytes(b));
-        assert!(b.wrapping_sub(a) & 0xff_ffff >= 17_000, "~3.58 MHz over 5 ms");
+        assert!(
+            b.wrapping_sub(a) & 0xff_ffff >= 17_000,
+            "~3.58 MHz over 5 ms"
+        );
         assert_eq!(b & 0xff00_0000, 0);
     }
 }

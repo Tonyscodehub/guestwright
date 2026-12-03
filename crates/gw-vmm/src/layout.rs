@@ -54,6 +54,25 @@ pub fn pci_window(mem_bytes: u64) -> (u64, u64) {
     (start, PCI_MMIO_END)
 }
 
+/// Which chipset the guest sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Machine {
+    /// Intel 440FX + PIIX3/4, like QEMU's `pc`.
+    #[default]
+    Pc,
+    /// Intel Q35 (MCH + ICH9), like QEMU's `q35`; needed for SMM.
+    Q35,
+}
+
+/// PCI slots on a Q35 bus 0 (the LPC bridge is at 1f).
+pub const Q35_PCI_SLOTS: u8 = 32;
+/// Q35: USB controller at 00:1d.0, LPC bridge at 00:1f.0.
+pub const Q35_SLOT_USB: u8 = 0x1d;
+pub const Q35_SLOT_LPC: u8 = 0x1f;
+/// Q35 SMI registers: APM_CNT/APM_STS, and SMI_EN/SMI_STS in the PM block.
+pub const APM_PORT: u16 = 0xb2;
+pub const SMI_EN_OFFSET: u16 = 0x30;
+
 /// PCI configuration mechanism #1 (CONFIG_ADDRESS at 0xCF8, data at 0xCFC);
 /// a byte write to 0xCF9 is the reset control register.
 pub const PCI_CONFIG_PORT: u16 = 0xcf8;

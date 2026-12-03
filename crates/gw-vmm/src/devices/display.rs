@@ -13,7 +13,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use gw_core::display::{Mode, FB_SIZE, FILE_SIZE};
+use gw_core::display::{Mode, FB_SIZE, FILE_SIZE, POINTER_FLAGS_OFFSET};
 use kvm_bindings::kvm_userspace_memory_region;
 use kvm_ioctls::VmFd;
 
@@ -33,6 +33,63 @@ const DISPI_ID5: u16 = 0xb0c5;
 const DISPI_ENABLED: u16 = 0x01;
 
 const MMIO_BAR_SIZE: u32 = 0x1000;
+
+/// A minimal EDID 1.3 block for a monitor whose preferred (first detailed)
+/// mode is `w`×`h` at 60 Hz. OVMF reads it from BAR2 offset 0 (as QEMU's
+/// `edid=on` provides) and boots at that resolution, which Windows' basic
+/// display driver then keeps.
+pub fn edid(w: u32, h: u32) -> [u8; 128] {
+    let mut e = [0u8; 128];
+    e[0..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+    // Manufacturer "GWR", product 1, serial 1, week 1 of 2026.
+    let id = ((b'G' - b'@') as u16) << 10 | ((b'W' - b'@') as u16) << 5 | (b'R' - b'@') as u16;
+    e[8..10].copy_from_slice(&id.to_be_bytes());
+    e[10] = 1;
+    e[12] = 1;
+    e[16] = 1;
+    e[17] = (2026 - 1990) as u8;
+    e[18] = 1; // EDID 1.3
+    e[19] = 3;
+    e[20] = 0x80; // digital input
+    e[21] = (w / 40).min(255) as u8; // size in cm, roughly 96 dpi
+    e[22] = (h / 40).min(255) as u8;
+    e[23] = 120; // gamma 2.2
+    e[24] = 0x0a; // RGB colour, preferred timing is the first detailed one
+                  // No standard timings.
+    for i in (38..54).step_by(2) {
+        e[i] = 1;
+        e[i + 1] = 1;
+    }
+    // Detailed timing: w×h, CVT-ish reduced blanking, 60 Hz.
+    let (hb, vb) = (160u32, 35u32);
+    let clock = ((w + hb) as u64 * (h + vb) as u64 * 60 / 10_000) as u32; // in 10 kHz
+    let d = &mut e[54..72];
+    d[0..2].copy_from_slice(&(clock.min(0xffff) as u16).to_le_bytes());
+    d[2] = w as u8;
+    d[3] = hb as u8;
+    d[4] = (((w >> 8) & 0xf) << 4 | ((hb >> 8) & 0xf)) as u8;
+    d[5] = h as u8;
+    d[6] = vb as u8;
+    d[7] = (((h >> 8) & 0xf) << 4 | ((vb >> 8) & 0xf)) as u8;
+    d[8] = 48; // h sync offset
+    d[9] = 32; // h sync width
+    d[10] = 3 << 4 | 6; // v sync offset 3, width 6
+    d[12] = (w / 4) as u8; // image size in mm, low bits
+    d[13] = (h / 4) as u8;
+    d[14] = ((((w / 4) >> 8) & 0xf) << 4 | (((h / 4) >> 8) & 0xf)) as u8;
+    d[17] = 0x1e; // digital separate sync
+                  // Monitor name.
+    let n = &mut e[72..90];
+    n[3] = 0xfc;
+    let name = b"Guestwright\n ";
+    n[5..5 + name.len()].copy_from_slice(name);
+    // Two unused descriptors.
+    e[93] = 0x10;
+    e[111] = 0x10;
+    let sum: u32 = e[..127].iter().map(|b| *b as u32).sum();
+    e[127] = (256 - sum % 256) as u8;
+    e
+}
 
 /// The framebuffer's host memory: a shared mapping of the display file.
 pub struct SharedFb {
@@ -55,14 +112,20 @@ impl SharedFb {
             // shrinking a mapped file kills the reader with SIGBUS.
             Some(p) => {
                 let tmp = p.with_extension(format!("new-{}", std::process::id()));
-                let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp)?;
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&tmp)?;
                 f.set_len(FILE_SIZE as u64)?;
                 std::fs::rename(&tmp, p)?;
                 f
             }
             None => {
                 // SAFETY: memfd_create with a static NUL-terminated name.
-                let fd = unsafe { libc::memfd_create(c"guestwright-fb".as_ptr(), libc::MFD_CLOEXEC) };
+                let fd =
+                    unsafe { libc::memfd_create(c"guestwright-fb".as_ptr(), libc::MFD_CLOEXEC) };
                 if fd < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -85,7 +148,10 @@ impl SharedFb {
         if ptr == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(Self { ptr: ptr as *mut u8, _file: file })
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            _file: file,
+        })
     }
 
     pub fn fb_ptr(&self) -> *mut u8 {
@@ -96,6 +162,19 @@ impl SharedFb {
         let h = mode.encode();
         // SAFETY: the header page follows the framebuffer inside the mapping.
         unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), self.ptr.add(FB_SIZE), h.len()) };
+    }
+
+    /// Tell the Manager how the guest takes pointer input (`POINTER_*` flags).
+    pub fn set_pointer_flags(&self, flags: u32) {
+        let b = flags.to_le_bytes();
+        // SAFETY: the header page follows the framebuffer inside the mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                b.as_ptr(),
+                self.ptr.add(FB_SIZE + POINTER_FLAGS_OFFSET),
+                4,
+            )
+        };
     }
 
     fn read_fb(&self, off: usize, data: &mut [u8]) {
@@ -121,6 +200,8 @@ impl Drop for SharedFb {
 }
 
 pub struct BochsDisplay {
+    /// The monitor description at BAR2 offset 0.
+    edid: [u8; 128],
     /// KVM slot for the framebuffer. Declared first so the VM is released
     /// before the framebuffer memory it points at.
     vm: Option<(Arc<VmFd>, u32)>,
@@ -136,14 +217,30 @@ impl BochsDisplay {
     /// `vm`/`slot`: where to map the framebuffer (None in tests: accesses
     /// then go through `bar_read`/`bar_write`). `window`: the PCI memory
     /// window, to tell a real BAR address from a sizing probe.
-    pub fn new(fb: Arc<SharedFb>, vm: Option<(Arc<VmFd>, u32)>, window: (u64, u64)) -> Self {
+    /// `screen`: the monitor to describe to the guest (its preferred mode).
+    pub fn new(
+        fb: Arc<SharedFb>,
+        vm: Option<(Arc<VmFd>, u32)>,
+        window: (u64, u64),
+        screen: (u32, u32),
+    ) -> Self {
         let mut config = ConfigSpace::new(0x1234, 0x1111, 0x03_8000, 0x02, (0x1af4, 0x1100));
         config.add_prefetchable_bar(0, FB_SIZE as u32);
         config.add_mem_bar(2, MMIO_BAR_SIZE);
         let mut regs = [0u16; 16];
         regs[DISPI_ID] = DISPI_ID5;
         regs[VIDEO_MEMORY_64K] = (FB_SIZE >> 16) as u16;
-        let d = Self { vm, config, fb, regs, generation: 0, window, mapped_at: None };
+        let (w, h) = gw_core::display::fit_screen(screen);
+        let d = Self {
+            vm,
+            config,
+            fb,
+            regs,
+            generation: 0,
+            window,
+            mapped_at: None,
+            edid: edid(w, h),
+        };
         d.publish();
         d
     }
@@ -242,6 +339,11 @@ impl PciDevice for BochsDisplay {
         }
         data.fill(0);
         match off {
+            0..=0x3ff => {
+                for (i, b) in data.iter_mut().enumerate() {
+                    *b = self.edid.get(off + i).copied().unwrap_or(0);
+                }
+            }
             0x500..=0x51f => {
                 let r = self.regs[(off - 0x500) / 2];
                 let bytes = r.to_le_bytes();
@@ -251,7 +353,9 @@ impl PciDevice for BochsDisplay {
             }
             // QEMU extended registers: region size, then framebuffer endianness (little).
             0x600..=0x603 => data.copy_from_slice(&8u32.to_le_bytes()[..data.len().min(4)]),
-            0x604..=0x607 => data.copy_from_slice(&0x1e1e_1e1eu32.to_le_bytes()[..data.len().min(4)]),
+            0x604..=0x607 => {
+                data.copy_from_slice(&0x1e1e_1e1eu32.to_le_bytes()[..data.len().min(4)])
+            }
             _ => {}
         }
     }
@@ -280,7 +384,12 @@ mod tests {
     use super::*;
 
     fn display() -> BochsDisplay {
-        BochsDisplay::new(Arc::new(SharedFb::create(None).unwrap()), None, (0x8000_0000, 0xfec0_0000))
+        BochsDisplay::new(
+            Arc::new(SharedFb::create(None).unwrap()),
+            None,
+            (0x8000_0000, 0xfec0_0000),
+            (1280, 800),
+        )
     }
 
     fn w16(d: &mut BochsDisplay, idx: usize, v: u16) {
@@ -297,7 +406,11 @@ mod tests {
     fn identity_matches_what_ovmf_looks_for() {
         let mut d = display();
         assert_eq!(d.config().read(0), 0x1111_1234);
-        assert_eq!(d.config().read(2) >> 8, 0x03_8000, "display, other: no legacy VGA needed");
+        assert_eq!(
+            d.config().read(2) >> 8,
+            0x03_8000,
+            "display, other: no legacy VGA needed"
+        );
         assert_eq!(r16(&mut d, DISPI_ID) & 0xfff0, 0xb0c0);
         assert_eq!(r16(&mut d, VIDEO_MEMORY_64K) as usize, FB_SIZE >> 16);
         assert_eq!(d.config().read(4) & 0x8, 0x8, "BAR0 prefetchable");
@@ -351,6 +464,37 @@ mod tests {
         let mut d = display();
         let mut b = [0u8; 4];
         d.bar_read(2, 0x604, &mut b);
-        assert_eq!(u32::from_le_bytes(b), 0x1e1e_1e1e, "little-endian framebuffer");
+        assert_eq!(
+            u32::from_le_bytes(b),
+            0x1e1e_1e1e,
+            "little-endian framebuffer"
+        );
+    }
+
+    #[test]
+    fn edid_gives_firmware_our_resolution() {
+        let e = edid(2560, 1600);
+        assert_eq!(&e[..8], &[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+        assert_eq!(
+            e.iter().map(|b| *b as u32).sum::<u32>() % 256,
+            0,
+            "checksum"
+        );
+        // As OVMF's QemuVideoBochsEdid reads it.
+        let x = e[56] as u32 | ((e[58] as u32 & 0xf0) << 4);
+        let y = e[59] as u32 | ((e[61] as u32 & 0xf0) << 4);
+        assert_eq!((x, y), (2560, 1600));
+        let mut d = display();
+        let mut b = [0u8; 4];
+        d.bar_read(2, 56, &mut b);
+        assert_eq!(b[0], (1280 & 0xff) as u8);
+    }
+
+    #[test]
+    fn screens_fit_the_framebuffer() {
+        assert_eq!(gw_core::display::fit_screen((1920, 1080)), (1920, 1080));
+        assert_eq!(gw_core::display::fit_screen((2560, 1600)), (2560, 1600));
+        let (w, h) = gw_core::display::fit_screen((3840, 2160));
+        assert!(w as usize * h as usize * 4 <= gw_core::display::FB_SIZE && w > 3000);
     }
 }

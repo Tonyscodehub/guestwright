@@ -42,7 +42,11 @@ pub fn pkg_length(body_len: usize) -> Vec<u8> {
             1 if total < 0x40 => return vec![total as u8],
             2 if total < 0x1000 => return vec![(1 << 6) | (total & 0xf) as u8, (total >> 4) as u8],
             3 if total < 0x10_0000 => {
-                return vec![(2 << 6) | (total & 0xf) as u8, (total >> 4) as u8, (total >> 12) as u8]
+                return vec![
+                    (2 << 6) | (total & 0xf) as u8,
+                    (total >> 4) as u8,
+                    (total >> 12) as u8,
+                ]
             }
             4 if total < 0x1000_0000 => {
                 return vec![
@@ -141,7 +145,13 @@ impl EisaId {
         assert!(b.len() == 7, "EISA IDs are 7 characters");
         let c = |i: usize| ((b[i] - b'@') as u32) & 0x1f;
         let h = |i: usize| (b[i] as char).to_digit(16).expect("hex digit");
-        let v = (c(0) << 26) | (c(1) << 21) | (c(2) << 16) | (h(3) << 12) | (h(4) << 8) | (h(5) << 4) | h(6);
+        let v = (c(0) << 26)
+            | (c(1) << 21)
+            | (c(2) << 16)
+            | (h(3) << 12)
+            | (h(4) << 8)
+            | (h(5) << 4)
+            | h(6);
         v.swap_bytes()
     }
 }
@@ -356,7 +366,10 @@ mod tests {
         assert_eq!(EisaId("PNP0A03").value(), 0x030a_d041);
         assert_eq!(EisaId("PNP0501").value(), 0x0105_d041);
         assert_eq!(EisaId("PNP0B00").value(), 0x000b_d041);
-        assert_eq!(EisaId("PNP0A03").aml_bytes(), vec![0x0c, 0x41, 0xd0, 0x0a, 0x03]);
+        assert_eq!(
+            EisaId("PNP0A03").aml_bytes(),
+            vec![0x0c, 0x41, 0xd0, 0x0a, 0x03]
+        );
     }
 
     #[test]
@@ -364,7 +377,10 @@ mod tests {
         assert_eq!(Path("_S5").aml_bytes(), b"_S5_".to_vec());
         assert_eq!(Path("\\_SB").aml_bytes(), b"\\_SB_".to_vec());
         assert_eq!(Path("_SB.PCI0").aml_bytes(), b"\x2e_SB_PCI0".to_vec());
-        assert_eq!(Path("\\_SB.PCI0.COM1").aml_bytes(), b"\\\x2f\x03_SB_PCI0COM1".to_vec());
+        assert_eq!(
+            Path("\\_SB.PCI0.COM1").aml_bytes(),
+            b"\\\x2f\x03_SB_PCI0COM1".to_vec()
+        );
     }
 
     #[test]
@@ -376,14 +392,23 @@ mod tests {
         let bytes = Name(Path("\\_S5"), &pkg).aml_bytes();
         assert_eq!(
             bytes,
-            vec![0x08, b'\\', b'_', b'S', b'5', b'_', 0x12, 0x08, 0x04, 0x0a, 0x05, 0x0a, 0x05, 0x00, 0x00]
+            vec![
+                0x08, b'\\', b'_', b'S', b'5', b'_', 0x12, 0x08, 0x04, 0x0a, 0x05, 0x0a, 0x05,
+                0x00, 0x00
+            ]
         );
     }
 
     #[test]
     fn resource_template_for_com1() {
         // ResourceTemplate () { IO (Decode16, 0x3F8, 0x3F8, 1, 8) IRQNoFlags () {4} }
-        let rt = ResourceTemplate(vec![Resource::Io { base: 0x3f8, len: 8 }, Resource::Irq(4)]);
+        let rt = ResourceTemplate(vec![
+            Resource::Io {
+                base: 0x3f8,
+                len: 8,
+            },
+            Resource::Irq(4),
+        ]);
         assert_eq!(
             rt.aml_bytes(),
             vec![
@@ -401,7 +426,11 @@ mod tests {
         let n = Name(Path("_HID"), &hid);
         let d = Device(Path("RTC"), vec![&n]).aml_bytes();
         assert_eq!(&d[..2], &[0x5b, 0x82]);
-        assert_eq!(d[2] as usize, d.len() - 2, "PkgLength covers itself and the body");
+        assert_eq!(
+            d[2] as usize,
+            d.len() - 2,
+            "PkgLength covers itself and the body"
+        );
         assert_eq!(&d[3..7], b"RTC_");
     }
 
@@ -410,8 +439,20 @@ mod tests {
         for (r, size) in [
             (Resource::BusRange { min: 0, max: 0 }, 16),
             (Resource::IoRange { min: 0, max: 0xcf7 }, 16),
-            (Resource::MemRange32 { min: 0xc000_0000, max: 0xfebf_ffff }, 26),
-            (Resource::MemRange64 { min: 1 << 36, max: (1 << 37) - 1 }, 46),
+            (
+                Resource::MemRange32 {
+                    min: 0xc000_0000,
+                    max: 0xfebf_ffff,
+                },
+                26,
+            ),
+            (
+                Resource::MemRange64 {
+                    min: 1 << 36,
+                    max: (1 << 37) - 1,
+                },
+                46,
+            ),
             (Resource::Interrupt(16), 9),
         ] {
             let mut v = vec![];

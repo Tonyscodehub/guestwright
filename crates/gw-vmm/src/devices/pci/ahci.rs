@@ -10,7 +10,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -86,12 +86,17 @@ const MAX_XFER: u64 = 32 << 20;
 fn ata_string(s: &str, words: usize) -> Vec<u16> {
     let mut bytes = s.as_bytes().to_vec();
     bytes.resize(words * 2, b' ');
-    bytes.chunks(2).map(|c| (c[0] as u16) << 8 | c[1] as u16).collect()
+    bytes
+        .chunks(2)
+        .map(|c| (c[0] as u16) << 8 | c[1] as u16)
+        .collect()
 }
 
 /// What's plugged into a port.
 pub struct Drive {
-    file: File,
+    /// None: a DVD drive with no disc in it. Shared with the I/O worker.
+    file: Option<Arc<File>>,
+    path: Option<PathBuf>,
     atapi: bool,
     read_only: bool,
     /// In the drive's own units: 512-byte sectors, or 2048 for the DVD.
@@ -101,16 +106,28 @@ pub struct Drive {
     sense: (u8, u8, u8),
     read_bytes: u64,
     written_bytes: u64,
+    /// The disc changed and the guest hasn't been told yet (unit attention).
+    attention: bool,
+    /// Media event for GET EVENT STATUS NOTIFICATION: 0 none, 2 new
+    /// media, 3 media removal.
+    media_event: u8,
 }
+
+/// Told when the guest ejects a disc itself: (port, new image or None).
+pub type MediaListener = Box<dyn Fn(usize, Option<&Path>) + Send>;
 
 impl Drive {
     pub fn open(path: &Path, read_only: bool, atapi: bool, index: usize) -> std::io::Result<Self> {
         let read_only = read_only || atapi;
         let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
         let len = file.metadata()?.len();
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Ok(Self {
-            file,
+            file: Some(Arc::new(file)),
+            path: Some(path.to_path_buf()),
             atapi,
             read_only,
             blocks: len / if atapi { CD_SECTOR } else { SECTOR },
@@ -119,7 +136,69 @@ impl Drive {
             sense: (0, 0, 0),
             read_bytes: 0,
             written_bytes: 0,
+            attention: false,
+            media_event: 0,
         })
+    }
+
+    /// A DVD drive with nothing in it.
+    pub fn empty_dvd(index: usize) -> Self {
+        Self {
+            file: None,
+            path: None,
+            atapi: true,
+            read_only: true,
+            blocks: 0,
+            name: String::new(),
+            serial: format!("GW{index:04}00000000"),
+            sense: (0, 0, 0),
+            read_bytes: 0,
+            written_bytes: 0,
+            attention: false,
+            media_event: 0,
+        }
+    }
+
+    pub fn is_dvd(&self) -> bool {
+        self.atapi
+    }
+
+    /// The disc image in the drive, if any.
+    pub fn media(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Put `path` in this DVD drive (None ejects), telling the guest.
+    fn change_media(&mut self, path: Option<&Path>) -> std::io::Result<()> {
+        match path {
+            Some(p) => {
+                let file = OpenOptions::new().read(true).open(p)?;
+                let len = file.metadata()?.len();
+                if len < CD_SECTOR {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "that file is too small to be a disc image",
+                    ));
+                }
+                self.blocks = len / CD_SECTOR;
+                self.file = Some(Arc::new(file));
+                self.path = Some(p.to_path_buf());
+                self.name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.media_event = 2;
+            }
+            None => {
+                self.file = None;
+                self.path = None;
+                self.blocks = 0;
+                self.name.clear();
+                self.media_event = 3;
+            }
+        }
+        self.attention = true;
+        Ok(())
     }
 
     fn identify(&self) -> [u8; 512] {
@@ -176,10 +255,6 @@ impl Drive {
         out
     }
 
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> bool {
-        self.read_bytes += buf.len() as u64;
-        self.file.read_exact_at(buf, offset).is_ok()
-    }
 }
 
 /// One command's outcome.
@@ -188,6 +263,72 @@ enum Outcome {
     Ok { bytes: u32, pio_in: bool },
     /// ATA error: (status, error) for the task file.
     Err(u8, u8),
+    /// Reading or writing the image: done by the I/O worker, so the vCPU
+    /// that issued it goes straight back to the guest. (A vCPU held up by a
+    /// slow disk, a NAS say, misses the firmware's SMM rendezvous, and the
+    /// boot can then hang on a CPU that never starts.)
+    Io(IoReq),
+}
+
+/// Work for the I/O worker.
+enum IoOp {
+    Read { offset: u64, len: usize },
+    Write { offset: u64, data: Vec<u8> },
+    Flush,
+}
+
+struct IoReq {
+    file: Arc<File>,
+    op: IoOp,
+    /// For the outcome: a PIO data-in transfer, and a packet (ATAPI) one.
+    pio: bool,
+    atapi: bool,
+}
+
+struct Job {
+    port: usize,
+    slot: u32,
+    hdr_addr: u64,
+    /// The port's generation when issued: a reset in between drops it.
+    gen: u64,
+    code: u16,
+    prdt: Vec<(u64, u32)>,
+    req: IoReq,
+}
+
+/// Do a job's I/O (no locks held). Bytes moved, or None on an I/O error.
+fn do_io(mem: &GuestMemoryMmap, job: &Job) -> Option<u32> {
+    match &job.req.op {
+        IoOp::Read { offset, len } => {
+            let mut buf = vec![0u8; *len];
+            job.req.file.read_exact_at(&mut buf, *offset).ok()?;
+            Some(scatter_into(mem, &buf, &job.prdt))
+        }
+        IoOp::Write { offset, data } => {
+            job.req.file.write_all_at(data, *offset).ok()?;
+            Some(data.len() as u32)
+        }
+        IoOp::Flush => {
+            let _ = job.req.file.sync_data();
+            Some(0)
+        }
+    }
+}
+
+/// Scatter `data` into a PRDT. Returns bytes moved.
+fn scatter_into(mem: &GuestMemoryMmap, data: &[u8], prdt: &[(u64, u32)]) -> u32 {
+    let mut done = 0usize;
+    for &(addr, len) in prdt {
+        if done >= data.len() {
+            break;
+        }
+        let n = (len as usize).min(data.len() - done);
+        if mem.write_slice(&data[done..done + n], GuestAddress(addr)).is_err() {
+            break;
+        }
+        done += n;
+    }
+    done as u32
 }
 
 #[derive(Default)]
@@ -202,6 +343,10 @@ struct Port {
     sctl: u32,
     serr: u32,
     ci: u32,
+    /// The slot whose I/O the worker is doing.
+    busy: u32,
+    /// Bumped by resets, so late completions are dropped.
+    gen: u64,
     /// The device's signature FIS hasn't been delivered yet.
     sig_pending: bool,
 }
@@ -217,6 +362,9 @@ pub struct Ahci {
     last_report: Instant,
     reported: (u64, u64),
     diag: Diag,
+    media_listener: Option<MediaListener>,
+    /// The I/O worker (None: I/O is done in place, as in tests).
+    worker: Option<std::sync::mpsc::Sender<Job>>,
 }
 
 /// Counters and first-sight logging, for working out where a guest's driver
@@ -253,7 +401,13 @@ impl Diag {
         }
         let key = (port, code | if ok { 0 } else { 0x8000 });
         if self.seen.insert(key) {
-            self.event(|| format!("port {port}: {what} {:#04x} {}", code & 0xff, if ok { "ok" } else { "FAILED" }));
+            self.event(|| {
+                format!(
+                    "port {port}: {what} {:#04x} {}",
+                    code & 0xff,
+                    if ok { "ok" } else { "FAILED" }
+                )
+            });
         }
     }
 }
@@ -277,9 +431,64 @@ impl Ahci {
             last_report: Instant::now(),
             reported: (0, 0),
             diag: Diag::default(),
+            media_listener: None,
+            worker: None,
         };
         s.reset();
         s
+    }
+
+    /// Do disk and DVD I/O on a thread of its own from now on.
+    pub fn start_worker(this: &Arc<std::sync::Mutex<Ahci>>) {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let me = Arc::downgrade(this);
+        let mem = this.lock().unwrap().mem.clone();
+        let spawned = std::thread::Builder::new().name("sata-io".into()).spawn(move || {
+            for job in rx {
+                let moved = do_io(&mem, &job);
+                let Some(a) = me.upgrade() else { return };
+                a.lock().unwrap().finish(job, moved);
+            }
+        });
+        match spawned {
+            Ok(_) => this.lock().unwrap().worker = Some(tx),
+            Err(e) => log::warn!("SATA: no I/O thread ({e}); disk I/O runs on the vCPUs"),
+        }
+    }
+
+    /// Called whenever the guest ejects a disc itself.
+    pub fn set_media_listener(&mut self, l: MediaListener) {
+        self.media_listener = Some(l);
+    }
+
+    /// The DVD drives: (port, disc image or None when empty).
+    pub fn dvd_drives(&self) -> Vec<(usize, Option<PathBuf>)> {
+        self.drives
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.is_dvd())
+            .map(|(i, d)| (i, d.media().map(Path::to_path_buf)))
+            .collect()
+    }
+
+    /// Insert `path` into the DVD drive on `port`, or eject with None.
+    pub fn change_media(&mut self, port: usize, path: Option<&Path>) -> std::io::Result<()> {
+        let d = self
+            .drives
+            .get_mut(port)
+            .filter(|d| d.is_dvd())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("there's no DVD drive on port {port}"),
+                )
+            })?;
+        d.change_media(path)?;
+        match path {
+            Some(p) => log::info!("SATA port {port}: DVD now holds {}", p.display()),
+            None => log::info!("SATA port {port}: DVD ejected"),
+        }
+        Ok(())
     }
 
     /// Does the controller want its INTx line asserted?
@@ -294,7 +503,8 @@ impl Ahci {
         self.ghc = GHC_AE;
         self.is = 0;
         for i in 0..self.ports.len() {
-            self.ports[i] = Port::default();
+            let gen = self.ports[i].gen + 1;
+            self.ports[i] = Port { gen, ..Port::default() };
             self.reset_port(i);
         }
     }
@@ -305,6 +515,8 @@ impl Ahci {
         p.tfd = (1 << 8) | ST_OK as u32;
         p.sig = if atapi { SIG_ATAPI } else { SIG_ATA };
         p.ci = 0;
+        p.busy = 0;
+        p.gen += 1;
         p.sig_pending = true;
         self.post_signature(i);
     }
@@ -323,7 +535,9 @@ impl Ahci {
         fis[5] = (sig >> 16) as u8; // LBA mid
         fis[6] = (sig >> 24) as u8; // LBA high
         fis[12] = sig as u8; // count
-        let _ = self.mem.write_slice(&fis, GuestAddress(self.ports[i].fb + RFIS_D2H));
+        let _ = self
+            .mem
+            .write_slice(&fis, GuestAddress(self.ports[i].fb + RFIS_D2H));
         self.ports[i].is |= IS_DHRS;
         self.update_irq();
     }
@@ -408,7 +622,9 @@ impl Ahci {
                     }
                     if (self.ghc ^ v) & GHC_IE != 0 {
                         let on = v & GHC_IE != 0;
-                        self.diag.event(|| format!("interrupts {}", if on { "enabled" } else { "disabled" }));
+                        self.diag.event(|| {
+                            format!("interrupts {}", if on { "enabled" } else { "disabled" })
+                        });
                     }
                     self.ghc = GHC_AE | (v & GHC_IE);
                     self.update_irq();
@@ -445,6 +661,8 @@ impl Ahci {
                 }
                 if old & CMD_ST != 0 && p.cmd & CMD_ST == 0 {
                     p.ci = 0;
+                    p.busy = 0;
+                    p.gen += 1;
                 }
                 if p.cmd & CMD_FRE != 0 {
                     self.post_signature(i);
@@ -454,7 +672,8 @@ impl Ahci {
                 let was_reset = p.sctl & 0xf == 1;
                 p.sctl = v & 0xfff;
                 if was_reset && v & 0xf != 1 {
-                    self.diag.event(|| format!("port {i}: link reset (COMRESET)"));
+                    self.diag
+                        .event(|| format!("port {i}: link reset (COMRESET)"));
                     self.reset_port(i);
                 }
             }
@@ -468,17 +687,58 @@ impl Ahci {
     }
 
     fn run_commands(&mut self, i: usize) {
-        while self.ports[i].ci != 0 {
+        // One at a time per port, in order; while the worker has one, the
+        // rest wait for it.
+        while self.ports[i].ci != 0 && self.ports[i].busy == 0 {
             let slot = self.ports[i].ci.trailing_zeros();
             match self.run_slot(i, slot) {
-                Some(()) => self.ports[i].ci &= !(1 << slot),
+                Some(true) => self.ports[i].ci &= !(1 << slot),
+                Some(false) => self.ports[i].busy |= 1 << slot,
                 None => return,
             }
         }
     }
 
-    /// Execute command slot `slot`. Returns None if it failed (CI stays set).
-    fn run_slot(&mut self, i: usize, slot: u32) -> Option<()> {
+    /// The worker finished a job: complete its command.
+    fn finish(&mut self, job: Job, moved: Option<u32>) {
+        let i = job.port;
+        if self.ports[i].gen != job.gen {
+            return; // reset since: the guest has forgotten it
+        }
+        self.ports[i].busy &= !(1 << job.slot);
+        let outcome = self.io_outcome(i, &job.req, moved);
+        let ok = matches!(outcome, Outcome::Ok { .. });
+        self.diag.command(i, job.code, if job.code & 0x100 != 0 { "SCSI" } else { "ATA" }, ok);
+        self.complete(i, job.hdr_addr, outcome);
+        self.report();
+        if ok {
+            self.ports[i].ci &= !(1 << job.slot);
+            self.run_commands(i);
+        }
+    }
+
+    /// What finished I/O means for the task file (and counters).
+    fn io_outcome(&mut self, i: usize, req: &IoReq, moved: Option<u32>) -> Outcome {
+        match (moved, &req.op) {
+            (Some(bytes), op) => {
+                match op {
+                    IoOp::Read { len, .. } => self.drives[i].read_bytes += *len as u64,
+                    IoOp::Write { data, .. } => self.drives[i].written_bytes += data.len() as u64,
+                    IoOp::Flush => {}
+                }
+                if req.atapi {
+                    self.drives[i].sense = (0, 0, 0);
+                }
+                Outcome::Ok { bytes, pio_in: req.pio }
+            }
+            (None, _) if req.atapi => self.check_condition(i, 3, 0x11, 0),
+            (None, _) => Outcome::Err(ST_OK | ST_ERR, 0x40), // UNC
+        }
+    }
+
+    /// Execute command slot `slot`. Some(true): done; Some(false): handed
+    /// to the I/O worker; None: failed (CI stays set).
+    fn run_slot(&mut self, i: usize, slot: u32) -> Option<bool> {
         let hdr_addr = self.ports[i].clb + slot as u64 * 32;
         let mut hdr = [0u8; 16];
         self.mem.read_slice(&mut hdr, GuestAddress(hdr_addr)).ok()?;
@@ -490,7 +750,9 @@ impl Ahci {
         let mut prdt = Vec::with_capacity(prdtl);
         for k in 0..prdtl {
             let mut e = [0u8; 16];
-            self.mem.read_slice(&mut e, GuestAddress(ctba + 0x80 + k as u64 * 16)).ok()?;
+            self.mem
+                .read_slice(&mut e, GuestAddress(ctba + 0x80 + k as u64 * 16))
+                .ok()?;
             let addr = u64::from_le_bytes(e[0..8].try_into().unwrap()) & !1;
             let len = (u32::from_le_bytes(e[12..16].try_into().unwrap()) & 0x3f_ffff) + 1;
             prdt.push((addr, len));
@@ -503,26 +765,48 @@ impl Ahci {
                 self.ports[i].sig_pending = true;
                 self.post_signature(i);
             }
-            self.complete(i, hdr_addr, Outcome::Ok { bytes: 0, pio_in: false });
-            return Some(());
+            self.complete(
+                i,
+                hdr_addr,
+                Outcome::Ok {
+                    bytes: 0,
+                    pio_in: false,
+                },
+            );
+            return Some(true);
         }
         let acmd: [u8; 16] = table[0x40..0x50].try_into().unwrap();
-        let outcome = self.execute(i, cfis.try_into().unwrap(), &acmd, &prdt);
-        let ok = matches!(outcome, Outcome::Ok { .. });
-        if cfis[2] == 0xa0 {
-            self.diag.command(i, 0x100 | acmd[0] as u16, "SCSI", ok);
-        } else {
-            self.diag.command(i, cfis[2] as u16, "ATA", ok);
+        let code = if cfis[2] == 0xa0 { 0x100 | acmd[0] as u16 } else { cfis[2] as u16 };
+        let mut outcome = self.execute(i, cfis.try_into().unwrap(), &acmd, &prdt);
+        if let Outcome::Io(req) = outcome {
+            let job = Job { port: i, slot, hdr_addr, gen: self.ports[i].gen, code, prdt, req };
+            match &self.worker {
+                Some(w) => match w.send(job) {
+                    Ok(()) => return Some(false),
+                    // The worker's gone: do it here.
+                    Err(std::sync::mpsc::SendError(job)) => {
+                        let moved = do_io(&self.mem, &job);
+                        outcome = self.io_outcome(i, &job.req, moved);
+                    }
+                },
+                None => {
+                    let moved = do_io(&self.mem, &job);
+                    outcome = self.io_outcome(i, &job.req, moved);
+                }
+            }
         }
+        let ok = matches!(outcome, Outcome::Ok { .. });
+        self.diag.command(i, code, if code & 0x100 != 0 { "SCSI" } else { "ATA" }, ok);
         self.complete(i, hdr_addr, outcome);
         self.report();
-        ok.then_some(())
+        ok.then_some(true)
     }
 
     fn complete(&mut self, i: usize, hdr_addr: u64, outcome: Outcome) {
         let (status, error, bytes, pio_in) = match outcome {
             Outcome::Ok { bytes, pio_in } => (ST_OK, 0u8, bytes, pio_in),
             Outcome::Err(s, e) => (s, e, 0, false),
+            Outcome::Io(_) => unreachable!("I/O is finished before completing"),
         };
         let _ = self.mem.write_obj(bytes, GuestAddress(hdr_addr + 4));
         let p = &mut self.ports[i];
@@ -560,7 +844,8 @@ impl Ahci {
             | (f[8] as u64) << 24
             | (f[9] as u64) << 32
             | (f[10] as u64) << 40;
-        let lba28 = (f[4] as u64) | (f[5] as u64) << 8 | (f[6] as u64) << 16 | ((f[7] & 0xf) as u64) << 24;
+        let lba28 =
+            (f[4] as u64) | (f[5] as u64) << 8 | (f[6] as u64) << 16 | ((f[7] & 0xf) as u64) << 24;
         let count48 = match u16::from_le_bytes([f[12], f[13]]) {
             0 => 65536,
             n => n as u64,
@@ -574,7 +859,10 @@ impl Ahci {
         match (cmd, atapi) {
             (0xec, false) | (0xa1, true) => {
                 let id = self.drives[i].identify();
-                Outcome::Ok { bytes: self.scatter(&id, prdt), pio_in: true }
+                Outcome::Ok {
+                    bytes: self.scatter(&id, prdt),
+                    pio_in: true,
+                }
             }
             // IDENTIFY DEVICE to a packet device aborts, with its signature.
             (0xec, true) => {
@@ -585,18 +873,30 @@ impl Ahci {
             (0xc8, false) | (0x20, false) => self.disk_read(i, lba28, count28, prdt),
             (0x35, false) => self.disk_write(i, lba48, count48, prdt),
             (0xca, false) | (0x30, false) => self.disk_write(i, lba28, count28, prdt),
-            (0xe7, false) | (0xea, false) => {
-                let _ = self.drives[i].file.sync_data();
-                Outcome::Ok { bytes: 0, pio_in: false }
-            }
+            (0xe7, false) | (0xea, false) => match &self.drives[i].file {
+                Some(f) => Outcome::Io(IoReq { file: f.clone(), op: IoOp::Flush, pio: false, atapi: false }),
+                None => Outcome::Ok {
+                    bytes: 0,
+                    pio_in: false,
+                },
+            },
             // SET FEATURES, SET MULTIPLE, IDLE/STANDBY, READ VERIFY, NOP-ish.
-            (0xef | 0xc6 | 0xe0 | 0xe1 | 0xe2 | 0xe3 | 0x40 | 0x42 | 0x91, _) => Outcome::Ok { bytes: 0, pio_in: false },
+            (0xef | 0xc6 | 0xe0 | 0xe1 | 0xe2 | 0xe3 | 0x40 | 0x42 | 0x91, _) => Outcome::Ok {
+                bytes: 0,
+                pio_in: false,
+            },
             // CHECK POWER MODE: active.
-            (0xe5, _) => Outcome::Ok { bytes: 0, pio_in: false },
+            (0xe5, _) => Outcome::Ok {
+                bytes: 0,
+                pio_in: false,
+            },
             (0x08, true) => {
                 self.ports[i].sig_pending = true;
                 self.post_signature(i);
-                Outcome::Ok { bytes: 0, pio_in: false }
+                Outcome::Ok {
+                    bytes: 0,
+                    pio_in: false,
+                }
             }
             (0xa0, true) => self.packet(i, acmd, f[3] & 1 == 0, prdt),
             _ => {
@@ -612,18 +912,7 @@ impl Ahci {
 
     /// Scatter `data` into the PRDT. Returns bytes moved.
     fn scatter(&self, data: &[u8], prdt: &[(u64, u32)]) -> u32 {
-        let mut done = 0usize;
-        for &(addr, len) in prdt {
-            if done >= data.len() {
-                break;
-            }
-            let n = (len as usize).min(data.len() - done);
-            if self.mem.write_slice(&data[done..done + n], GuestAddress(addr)).is_err() {
-                break;
-            }
-            done += n;
-        }
-        done as u32
+        scatter_into(&self.mem, data, prdt)
     }
 
     fn gather(&self, len: usize, prdt: &[(u64, u32)]) -> Option<Vec<u8>> {
@@ -634,7 +923,9 @@ impl Ahci {
                 break;
             }
             let n = (l as usize).min(len - done);
-            self.mem.read_slice(&mut out[done..done + n], GuestAddress(addr)).ok()?;
+            self.mem
+                .read_slice(&mut out[done..done + n], GuestAddress(addr))
+                .ok()?;
             done += n;
         }
         (done == len).then_some(out)
@@ -642,14 +933,21 @@ impl Ahci {
 
     fn disk_read(&mut self, i: usize, lba: u64, count: u64, prdt: &[(u64, u32)]) -> Outcome {
         let bytes = count * SECTOR;
-        if lba + count > self.drives[i].blocks || bytes > MAX_XFER || bytes > Self::prdt_capacity(prdt) {
+        if lba + count > self.drives[i].blocks
+            || bytes > MAX_XFER
+            || bytes > Self::prdt_capacity(prdt)
+        {
             return Outcome::Err(ST_OK | ST_ERR, ERR_ABRT | 0x10);
         }
-        let mut buf = vec![0u8; bytes as usize];
-        if !self.drives[i].read_at(lba * SECTOR, &mut buf) {
-            return Outcome::Err(ST_OK | ST_ERR, 0x40); // UNC
+        match &self.drives[i].file {
+            Some(f) => Outcome::Io(IoReq {
+                file: f.clone(),
+                op: IoOp::Read { offset: lba * SECTOR, len: bytes as usize },
+                pio: false,
+                atapi: false,
+            }),
+            None => Outcome::Err(ST_OK | ST_ERR, 0x40), // UNC
         }
-        Outcome::Ok { bytes: self.scatter(&buf, prdt), pio_in: false }
     }
 
     fn disk_write(&mut self, i: usize, lba: u64, count: u64, prdt: &[(u64, u32)]) -> Outcome {
@@ -661,12 +959,15 @@ impl Ahci {
         let Some(buf) = self.gather(bytes as usize, prdt) else {
             return Outcome::Err(ST_OK | ST_ERR, ERR_ABRT);
         };
-        let d = &mut self.drives[i];
-        if d.file.write_all_at(&buf, lba * SECTOR).is_err() {
-            return Outcome::Err(ST_OK | ST_ERR, 0x40);
+        match &self.drives[i].file {
+            Some(f) => Outcome::Io(IoReq {
+                file: f.clone(),
+                op: IoOp::Write { offset: lba * SECTOR, data: buf },
+                pio: false,
+                atapi: false,
+            }),
+            None => Outcome::Err(ST_OK | ST_ERR, 0x40),
         }
-        d.written_bytes += bytes;
-        Outcome::Ok { bytes: bytes as u32, pio_in: false }
     }
 
     // ---- ATAPI (SCSI MMC over PACKET) ----
@@ -681,7 +982,36 @@ impl Ahci {
         let blocks = self.drives[i].blocks;
         let be16 = |o: usize| u16::from_be_bytes([cdb[o], cdb[o + 1]]) as usize;
         let be32 = |o: usize| u32::from_be_bytes(cdb[o..o + 4].try_into().unwrap()) as u64;
+        let present = self.drives[i].file.is_some();
+        // Commands that report on the drive rather than the disc go through
+        // whatever the tray holds; the rest first hear about a disc change,
+        // then fail while the drive is empty.
+        let about_drive = matches!(
+            op,
+            0x03 | 0x12 | 0x46 | 0x4a | 0x1a | 0x5a | 0x1e | 0x1b | 0xbd | 0xbb
+        );
+        if !about_drive {
+            if std::mem::take(&mut self.drives[i].attention) {
+                return self.check_condition(i, 6, 0x28, 0); // medium may have changed
+            }
+            if !present {
+                return self.check_condition(i, 2, 0x3a, 0); // medium not present
+            }
+        }
         let reply: Vec<u8> = match op {
+            0x1b if cdb[4] & 3 == 2 => {
+                // START STOP UNIT with eject: Windows' "Eject".
+                if present {
+                    let _ = self.drives[i].change_media(None);
+                    self.drives[i].attention = false;
+                    self.diag
+                        .event(|| format!("port {i}: the guest ejected the disc"));
+                    if let Some(l) = &self.media_listener {
+                        l(i, None);
+                    }
+                }
+                vec![]
+            }
             0x00 | 0x1e | 0x1b | 0xbb | 0xb6 | 0x35 => vec![], // TUR, lock, start/stop, speed, streaming, sync
             0x03 => {
                 let (k, a, q) = std::mem::take(&mut self.drives[i].sense);
@@ -737,25 +1067,39 @@ impl Ahci {
                 if bytes > MAX_XFER || bytes > Self::prdt_capacity(prdt) {
                     return self.check_condition(i, 5, 0x24, 0);
                 }
-                let mut buf = vec![0u8; bytes as usize];
-                if !self.drives[i].read_at(lba * CD_SECTOR, &mut buf) {
+                let Some(f) = &self.drives[i].file else {
                     return self.check_condition(i, 3, 0x11, 0);
-                }
-                self.drives[i].sense = (0, 0, 0);
-                return Outcome::Ok { bytes: self.scatter(&buf, prdt), pio_in: pio };
+                };
+                return Outcome::Io(IoReq {
+                    file: f.clone(),
+                    op: IoOp::Read { offset: lba * CD_SECTOR, len: bytes as usize },
+                    pio,
+                    atapi: true,
+                });
             }
             0x43 => match self.read_toc(cdb, blocks) {
                 Some(d) => d,
                 None => return self.check_condition(i, 5, 0x24, 0),
             },
-            0x46 => Self::get_configuration(cdb, blocks),
+            0x46 => Self::get_configuration(cdb, present),
             0x4a => {
                 if cdb[1] & 1 == 0 {
                     return self.check_condition(i, 5, 0x24, 0);
                 }
                 if cdb[4] & 0x10 != 0 {
-                    // Media class: no change, media present.
-                    vec![0, 6, 0x04, 0x10, 0x00, 0x02, 0, 0]
+                    // Media class: any change since last asked, and whether
+                    // there's a disc.
+                    let event = std::mem::take(&mut self.drives[i].media_event);
+                    vec![
+                        0,
+                        6,
+                        0x04,
+                        0x10,
+                        event,
+                        if present { 0x02 } else { 0x00 },
+                        0,
+                        0,
+                    ]
                 } else {
                     vec![0, 2, 0x80, 0x10]
                 }
@@ -785,7 +1129,8 @@ impl Ahci {
                 d[5] = 0x0f;
                 d[6] = 0x01;
                 d[8..12].copy_from_slice(&0x0003_0000u32.to_be_bytes());
-                d[12..16].copy_from_slice(&((0x0003_0000 + blocks.max(1) - 1) as u32).to_be_bytes());
+                d[12..16]
+                    .copy_from_slice(&((0x0003_0000 + blocks.max(1) - 1) as u32).to_be_bytes());
                 d
             }
             0xbd => vec![0, 0, 0, 0, 0, 0, 0, 0],
@@ -807,7 +1152,10 @@ impl Ahci {
         if data.len() < cap && !data.is_empty() {
             data.resize(cap.min(alloc), 0);
         }
-        Outcome::Ok { bytes: self.scatter(&data, prdt), pio_in: pio && !data.is_empty() }
+        Outcome::Ok {
+            bytes: self.scatter(&data, prdt),
+            pio_in: pio && !data.is_empty(),
+        }
     }
 
     fn read_toc(&self, cdb: &[u8; 16], blocks: u64) -> Option<Vec<u8>> {
@@ -842,13 +1190,16 @@ impl Ahci {
         Some(d)
     }
 
-    fn get_configuration(cdb: &[u8; 16], blocks: u64) -> Vec<u8> {
+    fn get_configuration(cdb: &[u8; 16], present: bool) -> Vec<u8> {
         let rt = cdb[1] & 3;
         let start = u16::from_be_bytes([cdb[2], cdb[3]]);
         let features: [(u16, Vec<u8>); 5] = [
-            (0x0000, vec![0x00, 0x10, 0x01, 0x00, 0x00, 0x08, 0x00, 0x00]), // DVD-ROM (current), CD-ROM
-            (0x0001, vec![0, 0, 0, 2, 1, 0, 0, 0]),                         // core: ATAPI, DBE
-            (0x0003, vec![0x29, 0, 0, 0]),                                  // removable: tray, eject, lock
+            (
+                0x0000,
+                vec![0x00, 0x10, present as u8, 0x00, 0x00, 0x08, 0x00, 0x00],
+            ), // DVD-ROM (current if loaded), CD-ROM
+            (0x0001, vec![0, 0, 0, 2, 1, 0, 0, 0]), // core: ATAPI, DBE
+            (0x0003, vec![0x29, 0, 0, 0]),          // removable: tray, eject, lock
             (0x0010, {
                 let mut v = (CD_SECTOR as u32).to_be_bytes().to_vec();
                 v.extend_from_slice(&[0, 1, 0, 0]);
@@ -856,9 +1207,10 @@ impl Ahci {
             }),
             (0x001f, vec![0, 0, 0, 0]), // DVD read
         ];
-        let _ = blocks;
         let mut d = vec![0u8; 8];
-        d[6..8].copy_from_slice(&0x0010u16.to_be_bytes());
+        if present {
+            d[6..8].copy_from_slice(&0x0010u16.to_be_bytes());
+        }
         for (code, body) in features {
             let wanted = match rt {
                 2 => code == start,
@@ -886,8 +1238,8 @@ impl Ahci {
         let page = cdb[2] & 0x3f;
         // CD/DVD capabilities and mechanical status (0x2A).
         let caps: Vec<u8> = vec![
-            0x2a, 0x12, 0x3b, 0x00, 0x71, 0x00, 0x29, 0x00, 0x02, 0xc2, 0x00, 0x02, 0x00, 0x00, 0x02, 0xc2, 0x00,
-            0x00, 0x00, 0x00,
+            0x2a, 0x12, 0x3b, 0x00, 0x71, 0x00, 0x29, 0x00, 0x02, 0xc2, 0x00, 0x02, 0x00, 0x00,
+            0x02, 0xc2, 0x00, 0x00, 0x00, 0x00,
         ];
         let errors: Vec<u8> = vec![0x01, 0x06, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00];
         let body = match page {
@@ -912,8 +1264,16 @@ impl Ahci {
         if self.last_report.elapsed().as_secs() < 10 {
             return;
         }
-        let totals = self.drives.iter().fold((0, 0), |a, d| (a.0 + d.read_bytes, a.1 + d.written_bytes));
-        let counts = (self.diag.commands, self.diag.errors, self.diag.irqs, self.diag.regs);
+        let totals = self
+            .drives
+            .iter()
+            .fold((0, 0), |a, d| (a.0 + d.read_bytes, a.1 + d.written_bytes));
+        let counts = (
+            self.diag.commands,
+            self.diag.errors,
+            self.diag.irqs,
+            self.diag.regs,
+        );
         if totals == self.reported && counts == self.diag.last {
             return;
         }
@@ -948,7 +1308,8 @@ impl PciDevice for Ahci {
         let (cmd, abar) = (self.config.read(1) & 0xffff, self.config.read(4 + ABAR));
         let key = (cmd as u64) << 32 | abar as u64;
         if reg <= 15 && self.diag.config_seen.insert(key) {
-            self.diag.event(|| format!("PCI command {cmd:#06x}, ABAR {abar:#010x}"));
+            self.diag
+                .event(|| format!("PCI command {cmd:#06x}, ABAR {abar:#010x}"));
         }
     }
     fn bar_read(&mut self, bar: usize, offset: u64, data: &mut [u8]) {
@@ -1036,7 +1397,10 @@ mod tests {
         assert_eq!(a.read_reg(0x100 + P_CI), 0);
         let total: u32 = mem.read_obj(GuestAddress(BUF + 120)).unwrap();
         assert_eq!(total, 2048);
-        assert_eq!(mem.read_obj::<u8>(GuestAddress(FB + RFIS_PIO)).unwrap(), 0x5f);
+        assert_eq!(
+            mem.read_obj::<u8>(GuestAddress(FB + RFIS_PIO)).unwrap(),
+            0x5f
+        );
         // READ DMA EXT, LBA 3, 2 sectors.
         f[2] = 0x25;
         f[4] = 3;
@@ -1046,6 +1410,38 @@ mod tests {
         assert_eq!(mem.read_obj::<u8>(GuestAddress(BUF + 512)).unwrap(), 4);
         assert_eq!(mem.read_obj::<u32>(GuestAddress(CLB + 4)).unwrap(), 1024);
         assert_ne!(a.read_reg(0x100 + P_IS) & IS_DHRS, 0);
+    }
+
+    #[test]
+    fn io_runs_on_the_worker_and_completes_later() {
+        let (a, mem, _f) = setup(false, 1 << 20);
+        let a = Arc::new(std::sync::Mutex::new(a));
+        Ahci::start_worker(&a);
+        let mut f = [0u8; 20];
+        f[0] = 0x27;
+        f[1] = 0x80;
+        // READ DMA EXT, LBA 7, 1 sector.
+        f[2] = 0x25;
+        f[4] = 7;
+        f[12] = 1;
+        issue(&mut a.lock().unwrap(), &mem, f, [0; 16], 512);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while a.lock().unwrap().read_reg(0x100 + P_CI) != 0 {
+            assert!(Instant::now() < deadline, "never completed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(mem.read_obj::<u8>(GuestAddress(BUF)).unwrap(), 7);
+        assert_ne!(a.lock().unwrap().read_reg(0x100 + P_IS) & IS_DHRS, 0);
+        // A reset while the worker has a command: its completion is dropped.
+        f[4] = 9;
+        {
+            let mut g = a.lock().unwrap();
+            issue(&mut g, &mem, f, [0; 16], 512);
+            g.write_reg(GHC, GHC_HR);
+            assert_eq!(g.read_reg(0x100 + P_CI), 0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(a.lock().unwrap().read_reg(0x100 + P_CI), 0);
     }
 
     #[test]
@@ -1104,7 +1500,10 @@ mod tests {
         c = [0; 16];
         c[0] = 0x25;
         issue(&mut a, &mem, f, c, 8);
-        assert_eq!(mem.read_obj::<u32>(GuestAddress(BUF)).unwrap(), 63u32.to_be());
+        assert_eq!(
+            mem.read_obj::<u32>(GuestAddress(BUF)).unwrap(),
+            63u32.to_be()
+        );
         c = [0; 16];
         c[0] = 0x28;
         c[5] = 2;
@@ -1143,7 +1542,10 @@ mod tests {
         c[0] = 0x46;
         c[8] = 0xff;
         issue(&mut a, &mem, f, c, 255);
-        assert_eq!(mem.read_obj::<u16>(GuestAddress(BUF + 6)).unwrap(), 0x10u16.to_be());
+        assert_eq!(
+            mem.read_obj::<u16>(GuestAddress(BUF + 6)).unwrap(),
+            0x10u16.to_be()
+        );
     }
 
     #[test]
@@ -1175,5 +1577,30 @@ mod tests {
         assert_eq!(a.read_reg(0x100 + P_SSTS) & 0xf, 3);
         assert_eq!(a.read_reg(CAP) & 0x1f, 0);
         assert_eq!(a.read_reg(PI), 1);
+    }
+
+    #[test]
+    fn dvd_eject_and_insert_tell_the_guest() {
+        let (mut a, mem, f) = setup(true, 2048 * 16);
+        let tur = |a: &mut Ahci, mem: &GuestMemoryMmap| {
+            let mut c = [0u8; 16];
+            c[0] = 0x00;
+            let mut cfis = [0u8; 20];
+            cfis[0] = 0x27;
+            cfis[1] = 0x80;
+            cfis[2] = 0xa0;
+            issue(a, mem, cfis, c, 512);
+            a.drives[0].sense
+        };
+        assert_eq!(tur(&mut a, &mem), (0, 0, 0));
+        a.change_media(0, None).unwrap();
+        assert_eq!(tur(&mut a, &mem), (6, 0x28, 0));
+        assert_eq!(tur(&mut a, &mem), (2, 0x3a, 0));
+        assert_eq!(a.dvd_drives(), vec![(0, None)]);
+        a.change_media(0, Some(f.path())).unwrap();
+        assert_eq!(a.drives[0].media_event, 2);
+        assert_eq!(tur(&mut a, &mem), (6, 0x28, 0));
+        assert_eq!(tur(&mut a, &mem), (0, 0, 0));
+        assert_eq!(a.drives[0].blocks, 16);
     }
 }

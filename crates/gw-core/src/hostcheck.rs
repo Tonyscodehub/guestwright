@@ -43,6 +43,34 @@ pub fn find_ovmf() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     })
 }
 
+/// The variable-store template with Secure Boot already on (distribution PK,
+/// Microsoft KEK and db keys) that goes with `code`, if the distribution
+/// ships one (Debian and Ubuntu do: `OVMF_VARS_4M.ms.fd`). It works with
+/// the non-SMM code image, which is the one we use.
+pub fn secure_boot_vars(code: &Path) -> Option<std::path::PathBuf> {
+    let vars = code.to_string_lossy().replace("CODE", "VARS");
+    let ms = vars.strip_suffix(".fd").map(|s| format!("{s}.ms.fd"))?;
+    Path::new(&ms).is_file().then(|| ms.into())
+}
+
+/// The Secure Boot build of `code` (`OVMF_CODE_4M.secboot.fd` beside
+/// `OVMF_CODE_4M.fd`): it has the Secure Boot code and requires SMM.
+pub fn secure_boot_code(code: &Path) -> Option<std::path::PathBuf> {
+    let p = code.to_string_lossy();
+    let sb = p.strip_suffix(".fd").map(|s| format!("{s}.secboot.fd"))?;
+    Path::new(&sb).is_file().then(|| sb.into())
+}
+
+/// Can ordinary users send pings? passt needs this to pass on a guest's pings.
+pub fn ping_allowed() -> Option<bool> {
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ping_group_range").ok()?;
+    let mut it = range.split_whitespace().filter_map(|v| v.parse::<i64>().ok());
+    let (lo, hi) = (it.next()?, it.next()?);
+    // SAFETY: getgid has no failure mode.
+    let gid = unsafe { libc::getgid() } as i64;
+    Some(lo <= gid && gid <= hi)
+}
+
 pub fn which(bin: &str) -> bool {
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
@@ -94,7 +122,16 @@ pub fn run() -> Vec<Item> {
     }
 
     match OVMF_PATHS.into_iter().find(|p| Path::new(p).exists()) {
-        Some(p) => out.push(item(Status::Ok, "UEFI firmware (OVMF)", p)),
+        Some(p) => {
+            out.push(item(Status::Ok, "UEFI firmware (OVMF)", p));
+            if secure_boot_vars(Path::new(p)).is_none() || secure_boot_code(Path::new(p)).is_none() {
+                out.push(item(
+                    Status::Warn,
+                    "Secure Boot",
+                    "this OVMF lacks its Secure Boot build or Microsoft-key template, so VMs can't use Secure Boot",
+                ));
+            }
+        }
         None => out.push(item(
             Status::Warn,
             "UEFI firmware (OVMF)",
@@ -105,6 +142,18 @@ pub fn run() -> Vec<Item> {
         out.push(item(Status::Ok, "swtpm", "TPM 2.0 for Windows 11"));
     } else {
         out.push(item(Status::Warn, "swtpm", "not found; needed for Windows 11 (sudo apt install swtpm)"));
+    }
+    if which("passt") {
+        out.push(item(Status::Ok, "passt", "networking for VMs"));
+        if ping_allowed() == Some(false) {
+            out.push(item(
+                Status::Warn,
+                "Ping from VMs",
+                "blocked by net.ipv4.ping_group_range; to allow it: echo 'net.ipv4.ping_group_range = 0 2147483647' | sudo tee /etc/sysctl.d/99-ping.conf && sudo sysctl --system",
+            ));
+        }
+    } else {
+        out.push(item(Status::Warn, "passt", "not found; VMs will have no network (sudo apt install passt)"));
     }
 
     match std::env::var("XDG_SESSION_TYPE").as_deref() {

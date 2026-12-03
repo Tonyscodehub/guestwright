@@ -72,9 +72,18 @@ One broker on the host. Every participant (the host desktop and each guest) is a
 | 1 | PCI bus, ACPI tables (power-off, reset, power button, PM timer), virtio-pci block | **Done – tested on Ubuntu's kernel** |
 | 2a | i440FX/PIIX machine identity, fw_cfg (CPUs, E820, ACPI table-loader), OVMF boot from ROM, ISO as a CD | **Done – Windows Boot Manager loads from the ISO** |
 | 2b | Display (bochs-display + framebuffer in the Manager), PS/2 keyboard and mouse | **Done – Windows Setup runs; mouse verified under X11** (Wayland pointer lock in 0.6.0) |
-| 2c | AHCI SATA controller: ATA disks and an ATAPI DVD drive, used by UEFI guests (inbox drivers in Windows and OVMF) | **Built; awaiting install test** |
-| 2d | TPM 2.0: CRB interface (ACPI TPM2 table, MSFT0101 device) backed by swtpm, state in the VM folder | **Built; awaiting install test** |
-| 2e | Persistent UEFI variables and Secure Boot, NVMe | Next |
+| 2c | AHCI SATA controller: ATA disks and an ATAPI DVD drive, used by UEFI guests (inbox drivers in Windows and OVMF) | **Done** (Windows 11 installed) |
+| 2d | Disk and DVD I/O on a worker thread, so a slow image (a NAS) never holds up a vCPU: a late vCPU misses OVMF's SMM rendezvous and KVM then drops the SIPI that should start it, hanging the boot. A watchdog restarts a boot stuck that way. | **Built; awaiting test** |
+| 2d | TPM 2.0: CRB interface (ACPI TPM2 table, MSFT0101 device) backed by swtpm, state in the VM folder | **Done** |
+| 2e | USB: PIIX3 UHCI controller with a HID tablet, so the pointer follows the host's without capture (the Manager switches automatically once the guest reads the tablet) | **Built; awaiting test** |
+| 2f | Network: Intel 82540EM (e1000) with checksum offload and TSO, on passt (user-mode, no root); stable per-VM MAC | **Built; awaiting test** |
+| 2g | Persistent UEFI variables (the store is an emulated CFI flash chip, saved to the VM's `uefi-vars.fd`) | **Done** |
+| 2g′ | Q35 chipset (MCH, ICH9 LPC, MMCONFIG, MCFG) and SMM: TSEG hidden outside SMM once firmware closes it, SMIs broadcast on APM_CNT, the variable store writable only from SMM. Windows VMs boot OVMF's Secure Boot build with Microsoft keys. Device DMA can't reach TSEG. SMBIOS tables (system, processor, memory) through fw_cfg | **Done** (Secure Boot On in Windows 11) |
+| 2h | Guest agent (Windows): Guest Tools disc with a self-installing agent that talks to the VMM over COM2 (framed, CRC-checked messages); shared text clipboard with the host desktop | **Built; awaiting test** |
+| 3a | Apps: the agent lists the Start apps (shell Apps folder, with icons) and launches them; the Manager publishes chosen apps as Linux `.desktop` launchers, single-instance so launchers reach the running Manager | **Built; awaiting test** |
+| 3b | Home folder as a Samba share mapped in Windows; file-type associations with a Manager editor | **Built** |
+| 3c | Seamless windows: per-window capture over the fast link, one host window per app window | **Built; in testing** |
+| 3d | Background service (`guestwright-manager --session`): detached VMs with PID files, start at login, launches, one `--window` process per app window, tray icon; the Manager attaches to running VMs | **Built; awaiting test** |
 | 1b | ioeventfd worker threads, MSI-X, virtio-net, vsock | Next |
 | 3 | Guestwright Tools for Windows: agent service, installer with virtio drivers | |
 | 4 | Seamless windows on Wayland, X11 fallback | Protocol and window model done |

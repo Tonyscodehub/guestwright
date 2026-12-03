@@ -94,8 +94,16 @@ impl I8042 {
             ccb: CCB_KBD_INT | CCB_SYS | CCB_XLAT,
             pending: None,
             last_was_cmd: false,
-            kbd: Keyboard { scanning: true, set: 2, ..Default::default() },
-            mouse: Mouse { sample_rate: 100, resolution: 2, ..Default::default() },
+            kbd: Keyboard {
+                scanning: true,
+                set: 2,
+                ..Default::default()
+            },
+            mouse: Mouse {
+                sample_rate: 100,
+                resolution: 2,
+                ..Default::default()
+            },
             read_since_tick: false,
             stats: Ps2Stats::default(),
         }
@@ -367,7 +375,11 @@ impl I8042 {
                 self.push(ACK, true);
             }
             0xff => {
-                self.mouse = Mouse { sample_rate: 100, resolution: 2, ..Default::default() };
+                self.mouse = Mouse {
+                    sample_rate: 100,
+                    resolution: 2,
+                    ..Default::default()
+                };
                 for x in [ACK, 0xaa, 0x00] {
                     self.push(x, true);
                 }
@@ -412,7 +424,11 @@ mod tests {
 
     fn dev() -> (I8042, Arc<VmControl>) {
         let c = Arc::new(VmControl::new().unwrap());
-        let d = I8042::new(c.clone(), Arc::new(LevelIrq::disconnected()), Arc::new(LevelIrq::disconnected()));
+        let d = I8042::new(
+            c.clone(),
+            Arc::new(LevelIrq::disconnected()),
+            Arc::new(LevelIrq::disconnected()),
+        );
         (d, c)
     }
 
@@ -465,7 +481,11 @@ mod tests {
         assert_eq!(drain(&mut d), vec![ACK, 0xab, 0x83]);
         out(&mut d, 0xed);
         out(&mut d, 0x02);
-        assert_eq!(drain(&mut d), vec![ACK, ACK], "LED command and its argument");
+        assert_eq!(
+            drain(&mut d),
+            vec![ACK, ACK],
+            "LED command and its argument"
+        );
     }
 
     #[test]
@@ -483,7 +503,11 @@ mod tests {
         let (mut d, _) = dev();
         cmd(&mut d, 0xd4);
         out(&mut d, 0xff);
-        assert_eq!(status(&mut d) & STATUS_AUX, STATUS_AUX, "mouse bytes flagged as aux");
+        assert_eq!(
+            status(&mut d) & STATUS_AUX,
+            STATUS_AUX,
+            "mouse bytes flagged as aux"
+        );
         assert_eq!(drain(&mut d), vec![ACK, 0xaa, 0x00]);
         d.mouse(5, 5, 0, 0);
         assert!(drain(&mut d).is_empty(), "not reporting yet");

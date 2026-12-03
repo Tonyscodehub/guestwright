@@ -56,7 +56,8 @@ fn gas_io(port: u16, bit_width: u8, access_size: u8) -> [u8; 12] {
 
 pub fn fadt(dsdt: u64, facs: u64) -> Vec<u8> {
     let mut b = vec![0u8; 276 - 36];
-    let mut put = |off: usize, bytes: &[u8]| b[off - 36..off - 36 + bytes.len()].copy_from_slice(bytes);
+    let mut put =
+        |off: usize, bytes: &[u8]| b[off - 36..off - 36 + bytes.len()].copy_from_slice(bytes);
 
     put(36, &(facs as u32).to_le_bytes()); // FIRMWARE_CTRL
     put(40, &(dsdt as u32).to_le_bytes()); // DSDT
@@ -70,7 +71,7 @@ pub fn fadt(dsdt: u64, facs: u64) -> Vec<u8> {
     put(96, &0x65u16.to_le_bytes()); // P_LVL2_LAT > 100: C2 not supported
     put(98, &0x3e9u16.to_le_bytes()); // P_LVL3_LAT > 1000: C3 not supported
     put(108, &[0x32]); // CENTURY register in CMOS
-    // IAPC_BOOT_ARCH: legacy devices, an 8042 PS/2 controller, no VGA.
+                       // IAPC_BOOT_ARCH: legacy devices, an 8042 PS/2 controller, no VGA.
     put(109, &(0x0001u16 | 0x0002 | 0x0004).to_le_bytes());
     // Flags: WBINVD, PROC_C1, SLP_BUTTON (no fixed sleep button),
     // RESET_REG_SUP. PWR_BUTTON stays clear: we have a fixed power button.
@@ -118,16 +119,54 @@ pub fn madt(num_cpus: u8) -> Vec<u8> {
 }
 
 /// The DSDT: PCI host bridge, legacy devices, and the S5 sleep state.
-pub fn dsdt(pci_slots: u8, window: (u64, u64), tpm: bool) -> Vec<u8> {
+/// ACPI names for the processor devices, C000–C01F.
+const CPU_NAMES: [&str; 32] = [
+    "C000", "C001", "C002", "C003", "C004", "C005", "C006", "C007", "C008", "C009", "C00A", "C00B",
+    "C00C", "C00D", "C00E", "C00F", "C010", "C011", "C012", "C013", "C014", "C015", "C016", "C017",
+    "C018", "C019", "C01A", "C01B", "C01C", "C01D", "C01E", "C01F",
+];
+
+pub fn dsdt(num_cpus: u8, pci_slots: u8, window: (u64, u64), tpm: bool) -> Vec<u8> {
+    dsdt_for(num_cpus, pci_slots, window, tpm, false, false)
+}
+
+/// The DSDT for a PC (440FX) or, with `q35`, a Q35 machine: a PCI Express
+/// root (PNP0A08, compatible with PNP0A03) with the legacy devices behind
+/// the ICH9 LPC bridge at 00:1f.0.
+pub fn dsdt_for(
+    num_cpus: u8,
+    pci_slots: u8,
+    window: (u64, u64),
+    tpm: bool,
+    q35: bool,
+    com2: bool,
+) -> Vec<u8> {
     // PCI host bridge.
-    let hid = EisaId("PNP0A03");
+    let hid = if q35 {
+        EisaId("PNP0A08")
+    } else {
+        EisaId("PNP0A03")
+    };
+    let cid = EisaId("PNP0A03");
     let zero = Int(0);
     let crs = ResourceTemplate(vec![
         Resource::BusRange { min: 0, max: 0 },
-        Resource::Io { base: PCI_CONFIG_PORT, len: 8 },
-        Resource::IoRange { min: 0x0000, max: 0x0cf7 },
-        Resource::IoRange { min: 0x0d00, max: 0xffff },
-        Resource::MemRange32 { min: window.0 as u32, max: (window.1 - 1) as u32 },
+        Resource::Io {
+            base: PCI_CONFIG_PORT,
+            len: 8,
+        },
+        Resource::IoRange {
+            min: 0x0000,
+            max: 0x0cf7,
+        },
+        Resource::IoRange {
+            min: 0x0d00,
+            max: 0xffff,
+        },
+        Resource::MemRange32 {
+            min: window.0 as u32,
+            max: (window.1 - 1) as u32,
+        },
     ]);
     // _PRT: INTA# of each slot goes straight to an IOAPIC pin.
     let prt = OwnedPackage(
@@ -143,6 +182,7 @@ pub fn dsdt(pci_slots: u8, window: (u64, u64), tpm: bool) -> Vec<u8> {
             .collect(),
     );
     let n_hid = Name(Path("_HID"), &hid);
+    let n_cid = Name(Path("_CID"), &cid);
     let n_adr = Name(Path("_ADR"), &zero);
     let n_seg = Name(Path("_SEG"), &zero);
     let n_uid = Name(Path("_UID"), &zero);
@@ -153,11 +193,30 @@ pub fn dsdt(pci_slots: u8, window: (u64, u64), tpm: bool) -> Vec<u8> {
     // COM1.
     let com_hid = EisaId("PNP0501");
     let one = Int(1);
-    let com_crs = ResourceTemplate(vec![Resource::Io { base: 0x3f8, len: 8 }, Resource::Irq(4)]);
+    let com_crs = ResourceTemplate(vec![
+        Resource::Io {
+            base: 0x3f8,
+            len: 8,
+        },
+        Resource::Irq(4),
+    ]);
     let c_hid = Name(Path("_HID"), &com_hid);
     let c_uid = Name(Path("_UID"), &one);
     let c_crs = Name(Path("_CRS"), &com_crs);
     let com1 = Device(Path("COM1"), vec![&c_hid, &c_uid, &c_crs]);
+    // COM2: the guest agent's line to the host.
+    let two = Int(2);
+    let com2_crs = ResourceTemplate(vec![
+        Resource::Io {
+            base: 0x2f8,
+            len: 8,
+        },
+        Resource::Irq(3),
+    ]);
+    let c2_hid = Name(Path("_HID"), &com_hid);
+    let c2_uid = Name(Path("_UID"), &two);
+    let c2_crs = Name(Path("_CRS"), &com2_crs);
+    let com2_dev = Device(Path("COM2"), vec![&c2_hid, &c2_uid, &c2_crs]);
 
     // CMOS RTC.
     let rtc_hid = EisaId("PNP0B00");
@@ -198,12 +257,44 @@ pub fn dsdt(pci_slots: u8, window: (u64, u64), tpm: bool) -> Vec<u8> {
     // the I/O ranges PCI0 produces. As siblings of PCI0 their ports would
     // overlap PCI0's own window, and Windows then refuses to start the PCI
     // bus at all (Code 12, a resource conflict) and with it every PCI device.
-    let isa_adr = Int(0x0001_0000);
+    let isa_adr = Int(if q35 { 0x001f_0000 } else { 0x0001_0000 });
     let i_adr = Name(Path("_ADR"), &isa_adr);
-    let isa = Device(Path("ISA_"), vec![&i_adr, &com1, &rtc, &ps2k, &ps2m]);
-    let pci0 = Device(Path("PCI0"), vec![&n_hid, &n_adr, &n_seg, &n_uid, &n_bbn, &n_crs, &n_prt, &isa]);
+    let mut isa_parts: Vec<&dyn Aml> = vec![&i_adr, &com1, &rtc, &ps2k, &ps2m];
+    if com2 {
+        isa_parts.push(&com2_dev);
+    }
+    let isa = Device(Path("ISA_"), isa_parts);
+    let mut pci0_parts: Vec<&dyn Aml> = vec![&n_hid];
+    if q35 {
+        pci0_parts.push(&n_cid);
+    }
+    pci0_parts.extend([
+        &n_adr as &dyn Aml,
+        &n_seg,
+        &n_uid,
+        &n_bbn,
+        &n_crs,
+        &n_prt,
+        &isa,
+    ]);
+    let pci0 = Device(Path("PCI0"), pci0_parts);
+
+    // One processor device per vCPU, matched to the MADT by _UID (= the
+    // ACPI processor UID there). Windows expects these alongside the MADT.
+    let cpu_hid = Str("ACPI0007");
+    let cpu_uids: Vec<Int> = (0..num_cpus as u64).map(Int).collect();
+    let cpu_parts: Vec<(Name, Name)> = cpu_uids
+        .iter()
+        .map(|u| (Name(Path("_HID"), &cpu_hid), Name(Path("_UID"), u)))
+        .collect();
+    let cpus: Vec<Device> = cpu_parts
+        .iter()
+        .enumerate()
+        .map(|(i, (h, u))| Device(Path(CPU_NAMES[i]), vec![h as &dyn Aml, u]))
+        .collect();
 
     let mut devices: Vec<&dyn Aml> = vec![&pci0];
+    devices.extend(cpus.iter().map(|d| d as &dyn Aml));
     if tpm {
         devices.push(&tpm0);
     }
@@ -217,6 +308,17 @@ pub fn dsdt(pci_slots: u8, window: (u64, u64), tpm: bool) -> Vec<u8> {
     let mut body = sb.aml_bytes();
     s5.to_aml(&mut body);
     table(b"DSDT", 2, &body)
+}
+
+/// MCFG: where PCI Express configuration space (MMCONFIG) is, for bus 0–255
+/// of segment 0.
+pub fn mcfg(base: u64) -> Vec<u8> {
+    let mut b = vec![0u8; 8]; // reserved
+    b.extend_from_slice(&base.to_le_bytes());
+    b.extend_from_slice(&0u16.to_le_bytes()); // segment
+    b.extend_from_slice(&[0, 255]); // buses
+    b.extend_from_slice(&[0u8; 4]);
+    table(b"MCFG", 1, &b)
 }
 
 /// TPM2 table (revision 4) for a CRB interface: start method 7.
@@ -296,6 +398,18 @@ pub struct Blobs {
 }
 
 pub fn build_blobs(num_cpus: u8, pci_slots: u8, window: (u64, u64), tpm: bool) -> Blobs {
+    build_blobs_for(num_cpus, pci_slots, window, tpm, None, false)
+}
+
+/// As `build_blobs`; `ecam` (Q35) adds an MCFG table and the Q35 DSDT.
+pub fn build_blobs_for(
+    num_cpus: u8,
+    pci_slots: u8,
+    window: (u64, u64),
+    tpm: bool,
+    ecam: Option<u64>,
+    com2: bool,
+) -> Blobs {
     let mut tables: Vec<u8> = vec![];
     let mut pointers = vec![];
     let mut checksums = vec![];
@@ -306,39 +420,79 @@ pub fn build_blobs(num_cpus: u8, pci_slots: u8, window: (u64, u64), tpm: bool) -
         tables.resize(off, 0);
         if checksummed {
             t[9] = 0;
-            checksums.push(Checksum { blob: Blob::Tables, result: off + 9, start: off, len: t.len() });
+            checksums.push(Checksum {
+                blob: Blob::Tables,
+                result: off + 9,
+                start: off,
+                len: t.len(),
+            });
         }
         tables.extend_from_slice(&t);
         off
     };
 
     let facs = place(&mut tables, facs(), 64, false);
-    let dsdt = place(&mut tables, dsdt(pci_slots, window, tpm), 16, true);
+    let dsdt = place(
+        &mut tables,
+        dsdt_for(num_cpus, pci_slots, window, tpm, ecam.is_some(), com2),
+        16,
+        true,
+    );
     let fadt = place(&mut tables, fadt(dsdt as u64, facs as u64), 16, true);
     for (field, size) in [(36, 4), (40, 4), (132, 8), (140, 8)] {
-        pointers.push(Pointer { blob: Blob::Tables, offset: fadt + field, size });
+        pointers.push(Pointer {
+            blob: Blob::Tables,
+            offset: fadt + field,
+            size,
+        });
     }
     let madt = place(&mut tables, madt(num_cpus), 16, true);
     let mut entries = vec![fadt as u64, madt as u64];
     if tpm {
         entries.push(place(&mut tables, tpm2(), 16, true) as u64);
     }
+    if let Some(base) = ecam {
+        entries.push(place(&mut tables, mcfg(base), 16, true) as u64);
+    }
     let xsdt = place(&mut tables, xsdt(&entries), 16, true);
     for i in 0..entries.len() {
-        pointers.push(Pointer { blob: Blob::Tables, offset: xsdt + 36 + 8 * i, size: 8 });
+        pointers.push(Pointer {
+            blob: Blob::Tables,
+            offset: xsdt + 36 + 8 * i,
+            size: 8,
+        });
     }
 
     let mut rsdp = rsdp(xsdt as u64);
     rsdp[8] = 0;
     rsdp[32] = 0;
-    pointers.push(Pointer { blob: Blob::Rsdp, offset: 24, size: 8 });
+    pointers.push(Pointer {
+        blob: Blob::Rsdp,
+        offset: 24,
+        size: 8,
+    });
     // Order matters: the extended checksum covers the first one.
-    checksums.push(Checksum { blob: Blob::Rsdp, result: 8, start: 0, len: 20 });
-    checksums.push(Checksum { blob: Blob::Rsdp, result: 32, start: 0, len: 36 });
+    checksums.push(Checksum {
+        blob: Blob::Rsdp,
+        result: 8,
+        start: 0,
+        len: 20,
+    });
+    checksums.push(Checksum {
+        blob: Blob::Rsdp,
+        result: 32,
+        start: 0,
+        len: 36,
+    });
 
     // FADT's checksum must be computed after its pointers are patched, which
     // the loader does anyway: all ADD_POINTERs run before ADD_CHECKSUMs.
-    Blobs { rsdp, tables, pointers, checksums }
+    Blobs {
+        rsdp,
+        tables,
+        pointers,
+        checksums,
+    }
 }
 
 impl Blobs {
@@ -480,12 +634,20 @@ mod tests {
             let t = at(addr);
             assert_eq!(&t[..4], sig);
             let len = u32::from_le_bytes(t[4..8].try_into().unwrap()) as usize;
-            assert_eq!(sum(&t[..len]), 0, "{} checksum", String::from_utf8_lossy(sig));
+            assert_eq!(
+                sum(&t[..len]),
+                0,
+                "{} checksum",
+                String::from_utf8_lossy(sig)
+            );
             t[..len].to_vec()
         };
 
         let xsdt = table_at(xsdt_addr, b"XSDT");
-        let entries: Vec<u64> = xsdt[36..].chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let entries: Vec<u64> = xsdt[36..]
+            .chunks(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
         assert_eq!(entries.len(), 3);
         let tpm = table_at(entries[2], b"TPM2");
         assert_eq!(tpm.len(), 64);
@@ -522,8 +684,14 @@ mod tests {
         assert_eq!(n, 2 + b.pointers.len() + b.checksums.len());
         let ty = |i: usize| u32::from_le_bytes(cmds[i * 128..i * 128 + 4].try_into().unwrap());
         assert_eq!((ty(0), ty(1)), (1, 1), "allocations first");
-        assert!((2..2 + b.pointers.len()).all(|i| ty(i) == 2), "then pointers");
-        assert!((2 + b.pointers.len()..n).all(|i| ty(i) == 3), "then checksums");
+        assert!(
+            (2..2 + b.pointers.len()).all(|i| ty(i) == 2),
+            "then pointers"
+        );
+        assert!(
+            (2 + b.pointers.len()..n).all(|i| ty(i) == 3),
+            "then checksums"
+        );
         assert_eq!(&cmds[4..4 + 13], b"etc/acpi/rsdp");
         assert_eq!(cmds[4 + 56 + 4], 2, "RSDP in the F segment");
         // Checksum bytes are zero in the blobs handed to firmware.
@@ -537,7 +705,7 @@ mod tests {
 
     #[test]
     fn dsdt_window_follows_argument() {
-        let d = dsdt(8, (0xa000_0000, 0xfec0_0000), false);
+        let d = dsdt(2, 8, (0xa000_0000, 0xfec0_0000), false);
         let needle = 0xa000_0000u32.to_le_bytes();
         assert!(d.windows(4).any(|w| w == needle));
     }
@@ -571,8 +739,14 @@ mod tests {
             i += 1;
         }
         let segs = match b[i] {
-            0x2e => { i += 1; 2 }
-            0x2f => { i += 2; b[i - 1] as usize }
+            0x2e => {
+                i += 1;
+                2
+            }
+            0x2f => {
+                i += 2;
+                b[i - 1] as usize
+            }
             0x00 => return (String::new(), i + 1),
             _ => 1,
         };
@@ -634,12 +808,53 @@ mod tests {
     }
 
     #[test]
-    fn dsdt_parses_cleanly() {
-        let d = dsdt(PCI_SLOTS, WIN, true);
+    fn q35_tables() {
+        let d = dsdt_for(4, 32, (0xc000_0000, 0xe000_0000), false, true, true);
         let mut seen = vec![];
         walk_terms(&d[36..], 0, &mut seen);
-        for n in ["_SB_", "PCI0", "_HID", "_CRS", "_PRT", "COM1", "RTC_", "PS2K", "PS2M", "_S5_"] {
-            assert!(seen.iter().any(|s| s.contains(n)), "{n} missing from {seen:?}");
+        assert!(
+            seen.iter().any(|s| s.contains("_CID")),
+            "PCIe root is PNP0A03-compatible"
+        );
+        assert!(
+            seen.iter().any(|s| s.contains("COM2")),
+            "the agent's serial port"
+        );
+        // PNP0A08 as an EISA ID.
+        assert!(d
+            .windows(4)
+            .any(|w| w == EisaId("PNP0A08").value().to_le_bytes()));
+        let m = mcfg(0xe000_0000);
+        assert_eq!(m.len(), 36 + 8 + 16);
+        assert_eq!(
+            u64::from_le_bytes(m[44..52].try_into().unwrap()),
+            0xe000_0000
+        );
+        assert_eq!(m.iter().fold(0u8, |a, b| a.wrapping_add(*b)), 0);
+        let blobs = build_blobs_for(
+            4,
+            32,
+            (0xc000_0000, 0xe000_0000),
+            false,
+            Some(0xe000_0000),
+            false,
+        );
+        assert!(blobs.tables.windows(4).any(|w| w == b"MCFG"));
+    }
+
+    #[test]
+    fn dsdt_parses_cleanly() {
+        let d = dsdt(4, PCI_SLOTS, WIN, true);
+        let mut seen = vec![];
+        walk_terms(&d[36..], 0, &mut seen);
+        for n in [
+            "_SB_", "PCI0", "_HID", "_CRS", "_PRT", "COM1", "RTC_", "PS2K", "PS2M", "_S5_", "C000",
+            "C003",
+        ] {
+            assert!(
+                seen.iter().any(|s| s.contains(n)),
+                "{n} missing from {seen:?}"
+            );
         }
     }
 
@@ -651,13 +866,16 @@ mod tests {
         assert_eq!(rd32(64) as u16, PM_BASE + PM1_CNT_OFFSET);
         assert_eq!(rd32(76) as u16, PM_BASE + PM_TMR_OFFSET);
         assert_eq!(f[116], 1, "reset register is in I/O space");
-        assert_eq!(u64::from_le_bytes(f[120..128].try_into().unwrap()) as u16, RESET_PORT);
+        assert_eq!(
+            u64::from_le_bytes(f[120..128].try_into().unwrap()) as u16,
+            RESET_PORT
+        );
         assert_eq!(f[128], RESET_VALUE);
     }
 
     #[test]
     fn prt_has_one_entry_per_slot() {
-        let d = dsdt(8, WIN, false);
+        let d = dsdt(2, 8, WIN, false);
         // Each _PRT entry starts with a DWord address 0xSSSSFFFF.
         let count = (1..8u32)
             .filter(|s| {

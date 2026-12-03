@@ -8,7 +8,9 @@ use std::sync::Arc;
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
-use super::{read_config_bytes, Interrupt, VirtioDevice, INT_USED_RING, TYPE_BLOCK, VIRTIO_F_VERSION_1};
+use super::{
+    read_config_bytes, Interrupt, VirtioDevice, INT_USED_RING, TYPE_BLOCK, VIRTIO_F_VERSION_1,
+};
 
 const SECTOR_SHIFT: u64 = 9;
 const SECTOR_SIZE: u64 = 1 << SECTOR_SHIFT;
@@ -50,7 +52,10 @@ impl Block {
         let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
         let len = file.metadata()?.len();
         let mut id = [0u8; ID_BYTES];
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let n = name.len().min(ID_BYTES);
         id[..n].copy_from_slice(&name.as_bytes()[..n]);
         Ok(Self {
@@ -222,7 +227,10 @@ impl VirtioDevice for Block {
                     .collect();
                 let (status, written) = self.handle(&mem, &descs);
                 if status == S_OK {
-                    let data: u64 = descs[1..descs.len().saturating_sub(1)].iter().map(|d| d.1 as u64).sum();
+                    let data: u64 = descs[1..descs.len().saturating_sub(1)]
+                        .iter()
+                        .map(|d| d.1 as u64)
+                        .sum();
                     if written > 0 {
                         self.read_bytes += data;
                     } else {
@@ -244,7 +252,10 @@ impl VirtioDevice for Block {
             }
             // Activity for the health log, at most every 10 s.
             let now = std::time::Instant::now();
-            if self.last_report.is_none_or(|t| now.duration_since(t).as_secs() >= 10) {
+            if self
+                .last_report
+                .is_none_or(|t| now.duration_since(t).as_secs() >= 10)
+            {
                 self.last_report = Some(now);
                 log::info!(
                     "health: {} – {:.1} MB read, {:.1} MB written so far",
@@ -290,7 +301,14 @@ mod tests {
 
     /// Drive the full driver handshake over MMIO registers, then submit a
     /// three-descriptor request and check the result.
-    fn setup(image: &[u8]) -> (MmioTransport, GuestMemoryMmap, Arc<Interrupt>, tempfile::NamedTempFile) {
+    fn setup(
+        image: &[u8],
+    ) -> (
+        MmioTransport,
+        GuestMemoryMmap,
+        Arc<Interrupt>,
+        tempfile::NamedTempFile,
+    ) {
         let mut f = tempfile::NamedTempFile::new().unwrap();
         f.write_all(image).unwrap();
         let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
@@ -321,7 +339,14 @@ mod tests {
         (t, mem, irq, f)
     }
 
-    fn submit(t: &mut MmioTransport, mem: &GuestMemoryMmap, kind: u32, sector: u64, len: u32, avail_idx: u16) {
+    fn submit(
+        t: &mut MmioTransport,
+        mem: &GuestMemoryMmap,
+        kind: u32,
+        sector: u64,
+        len: u32,
+        avail_idx: u16,
+    ) {
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&kind.to_le_bytes());
         hdr[8..16].copy_from_slice(&sector.to_le_bytes());
@@ -333,8 +358,11 @@ mod tests {
         write_desc(mem, 1, DATA, len, data_flags, 2);
         write_desc(mem, 2, STATUS, 1, WRITE, 0);
         // avail ring: flags, idx, ring[]
-        mem.write_obj(0u16, GuestAddress(AVAIL + 4 + 2 * (avail_idx as u64 - 1) % 32))
-            .unwrap();
+        mem.write_obj(
+            0u16,
+            GuestAddress(AVAIL + 4 + 2 * (avail_idx as u64 - 1) % 32),
+        )
+        .unwrap();
         mem.write_obj(avail_idx, GuestAddress(AVAIL + 2)).unwrap();
         reg_w(t, 0x050, 0);
     }
@@ -398,7 +426,11 @@ mod tests {
         assert_eq!(u32::from_le_bytes(v), 2048);
         let mut cap = [0u8; 8];
         b.read_config(0, &mut cap);
-        assert_eq!(u64::from_le_bytes(cap), 16, "capacity stays in 512-byte sectors");
+        assert_eq!(
+            u64::from_le_bytes(cap),
+            16,
+            "capacity stays in 512-byte sectors"
+        );
     }
 
     #[test]

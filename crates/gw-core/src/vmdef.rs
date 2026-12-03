@@ -60,7 +60,34 @@ pub enum Boot {
         iso: Option<PathBuf>,
         #[serde(default)]
         secure_boot: bool,
+        /// Q35 (the default) or the older 440FX PC chipset.
+        #[serde(default, skip_serializing_if = "Chipset::is_default")]
+        chipset: Chipset,
     },
+}
+
+/// The chipset a UEFI VM sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Chipset {
+    /// Intel Q35: PCI Express, and SMM for Secure Boot.
+    #[default]
+    Q35,
+    /// Intel 440FX: older, without SMM (so no Secure Boot).
+    Pc,
+}
+
+impl Chipset {
+    pub fn is_default(&self) -> bool {
+        *self == Chipset::Q35
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Chipset::Q35 => "Q35 (recommended)",
+            Chipset::Pc => "i440FX (older)",
+        }
+    }
 }
 
 impl Boot {
@@ -97,6 +124,9 @@ pub struct VmDef {
     /// Unix seconds.
     #[serde(default)]
     pub created: u64,
+    /// Start in the background when the user logs in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_with_desktop: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -175,9 +205,9 @@ impl VmDef {
     pub fn limitations(&self) -> Option<&'static str> {
         match self.boot {
             Boot::Uefi { .. } => Some(
-                "UEFI boot is in preview. Disks and the install DVD are on a SATA controller Windows has \
-                 drivers for. There's a TPM 2.0 but no Secure Boot yet, so Windows 11 Setup \
-                 needs its Secure Boot check bypassed, and UEFI settings aren't kept between restarts.",
+                "UEFI boot is in preview. The disks, install DVD, network card (via passt), and USB \
+                 tablet are all devices Windows has drivers for. UEFI settings are kept in the VM's \
+                 folder, and Secure Boot runs on the Q35 chipset with SMM protecting its keys.",
             ),
             Boot::DirectKernel { .. } => None,
         }
@@ -207,6 +237,7 @@ mod tests {
             tpm: false,
             notes: String::new(),
             created: 0,
+            start_with_desktop: false,
         }
     }
 
@@ -226,7 +257,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let def = VmDef {
             guest_os: GuestOs::Windows11,
-            boot: Boot::Uefi { iso: Some("/isos/Win11.iso".into()), secure_boot: true },
+            boot: Boot::Uefi { iso: Some("/isos/Win11.iso".into()), secure_boot: true, chipset: Chipset::Q35 },
             tpm: true,
             ..linux()
         };

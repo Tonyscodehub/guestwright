@@ -9,3 +9,4 @@ authors.workspace = true
 postcard = { version = "1.2.0", features = ["alloc"] }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
+lz4_flex = "0.14.2"

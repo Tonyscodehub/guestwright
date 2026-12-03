@@ -7,6 +7,7 @@
 pub mod acpi;
 pub mod devices;
 pub mod layout;
+pub mod smbios;
 pub mod vcpu;
 pub mod vm;
 pub mod x86;

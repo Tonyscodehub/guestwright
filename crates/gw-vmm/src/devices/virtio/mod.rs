@@ -46,7 +46,10 @@ impl Interrupt {
 
     /// On a level-triggered line (PCI INTx with a resampler).
     pub fn new_level(line: Arc<LevelIrq>) -> Arc<Self> {
-        Arc::new(Self { status: AtomicU32::new(0), line })
+        Arc::new(Self {
+            status: AtomicU32::new(0),
+            line,
+        })
     }
 
     pub fn signal(&self, bits: u32) {

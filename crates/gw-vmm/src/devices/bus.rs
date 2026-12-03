@@ -134,7 +134,8 @@ mod tests {
     fn clones_share_the_map_and_remove_works() {
         let bus = Bus::new();
         let view = bus.clone();
-        bus.insert(Arc::new(Mutex::new(Echo(vec![]))), 0x1000, 0x100).unwrap();
+        bus.insert(Arc::new(Mutex::new(Echo(vec![]))), 0x1000, 0x100)
+            .unwrap();
         let mut b = [0u8; 1];
         assert!(view.read(0x1010, &mut b), "clone sees the insert");
         assert!(bus.remove(0x1000).is_some());

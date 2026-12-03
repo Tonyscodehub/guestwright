@@ -40,18 +40,17 @@ pub fn load_linux(mem: &GuestMemoryMmap, spec: &KernelSpec, mem_bytes: u64) -> R
     let mut kernel = File::open(spec.kernel).map_err(|e| Error::Io("opening kernel", e))?;
 
     // Try bzImage first, then a raw ELF vmlinux (handy for custom guest kernels).
-    let (entry, setup_header) =
-        match BzImage::load(mem, None, &mut kernel, Some(HIMEM_START)) {
-            Ok(r) => (
-                r.kernel_load.raw_value() + BZIMAGE_64BIT_ENTRY_OFFSET,
-                r.setup_header,
-            ),
-            Err(_) => {
-                let r = Elf::load(mem, None, &mut kernel, Some(HIMEM_START))
-                    .map_err(|e| Error::Kernel(e.to_string()))?;
-                (r.kernel_load.raw_value(), None)
-            }
-        };
+    let (entry, setup_header) = match BzImage::load(mem, None, &mut kernel, Some(HIMEM_START)) {
+        Ok(r) => (
+            r.kernel_load.raw_value() + BZIMAGE_64BIT_ENTRY_OFFSET,
+            r.setup_header,
+        ),
+        Err(_) => {
+            let r = Elf::load(mem, None, &mut kernel, Some(HIMEM_START))
+                .map_err(|e| Error::Kernel(e.to_string()))?;
+            (r.kernel_load.raw_value(), None)
+        }
+    };
 
     let mut params = boot_params::default();
     if let Some(hdr) = setup_header {
@@ -85,7 +84,9 @@ pub fn load_linux(mem: &GuestMemoryMmap, spec: &KernelSpec, mem_bytes: u64) -> R
             .ok_or(Error::Setup("initrd larger than guest RAM"))?
             & !0xfff;
         if addr < HIMEM_START.raw_value() + 0x100_0000 {
-            return Err(Error::Setup("initrd does not fit; give the guest more memory"));
+            return Err(Error::Setup(
+                "initrd does not fit; give the guest more memory",
+            ));
         }
         mem.write_slice(&data, GuestAddress(addr))
             .map_err(|_| Error::Setup("writing initrd"))?;
@@ -150,8 +151,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let k = dir.join("not-a-kernel");
         std::fs::write(&k, vec![0u8; 8192]).unwrap();
-        let mem =
-            GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 64 << 20)]).unwrap();
+        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 64 << 20)]).unwrap();
         let spec = KernelSpec {
             kernel: &k,
             initrd: None,

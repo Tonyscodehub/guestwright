@@ -33,6 +33,17 @@ pub fn default_root() -> PathBuf {
     base.join("guestwright").join("vms")
 }
 
+/// The Guest Tools disc (the guest agent), if it's installed: beside the
+/// VM library, or wherever GUESTWRIGHT_TOOLS points.
+pub fn guest_tools_iso() -> Option<PathBuf> {
+    let candidates = [
+        std::env::var_os("GUESTWRIGHT_TOOLS").map(PathBuf::from),
+        default_root().parent().map(|p| p.join("guest-tools.iso")),
+        std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("guest-tools.iso"))),
+    ];
+    candidates.into_iter().flatten().find(|p| p.is_file())
+}
+
 /// Folder-safe version of a VM name.
 pub fn slug(name: &str) -> String {
     let mut s: String = name
@@ -165,6 +176,7 @@ mod tests {
             tpm: false,
             notes: String::new(),
             created: 0,
+            start_with_desktop: false,
         }
     }
 

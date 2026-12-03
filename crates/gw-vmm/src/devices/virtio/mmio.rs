@@ -33,7 +33,11 @@ pub struct MmioTransport {
 }
 
 impl MmioTransport {
-    pub fn new(device: Box<dyn VirtioDevice>, mem: GuestMemoryMmap, interrupt: Arc<Interrupt>) -> Self {
+    pub fn new(
+        device: Box<dyn VirtioDevice>,
+        mem: GuestMemoryMmap,
+        interrupt: Arc<Interrupt>,
+    ) -> Self {
         let queues = device
             .queue_max_sizes()
             .iter()
@@ -96,7 +100,8 @@ impl MmioTransport {
             for q in &mut self.queues {
                 q.set_event_idx(false);
             }
-            self.device.activate(self.mem.clone(), self.interrupt.clone());
+            self.device
+                .activate(self.mem.clone(), self.interrupt.clone());
         }
     }
 
@@ -116,7 +121,10 @@ impl MmioTransport {
             }
             0x034 => self.queue().map(|q| q.max_size() as u32).unwrap_or(0),
             0x044 => self.queue().map(|q| q.ready() as u32).unwrap_or(0),
-            0x060 => self.interrupt.status.load(std::sync::atomic::Ordering::SeqCst),
+            0x060 => self
+                .interrupt
+                .status
+                .load(std::sync::atomic::Ordering::SeqCst),
             0x070 => self.status,
             0x0fc => self.config_generation,
             _ => 0,
@@ -147,12 +155,30 @@ impl MmioTransport {
             0x050 => self.notify(v as usize),
             0x064 => self.interrupt.ack(v),
             0x070 => self.set_status(v),
-            0x080 => self.queue().map(|q| q.set_desc_table_address(lo, None)).unwrap_or(()),
-            0x084 => self.queue().map(|q| q.set_desc_table_address(None, lo)).unwrap_or(()),
-            0x090 => self.queue().map(|q| q.set_avail_ring_address(lo, None)).unwrap_or(()),
-            0x094 => self.queue().map(|q| q.set_avail_ring_address(None, lo)).unwrap_or(()),
-            0x0a0 => self.queue().map(|q| q.set_used_ring_address(lo, None)).unwrap_or(()),
-            0x0a4 => self.queue().map(|q| q.set_used_ring_address(None, lo)).unwrap_or(()),
+            0x080 => self
+                .queue()
+                .map(|q| q.set_desc_table_address(lo, None))
+                .unwrap_or(()),
+            0x084 => self
+                .queue()
+                .map(|q| q.set_desc_table_address(None, lo))
+                .unwrap_or(()),
+            0x090 => self
+                .queue()
+                .map(|q| q.set_avail_ring_address(lo, None))
+                .unwrap_or(()),
+            0x094 => self
+                .queue()
+                .map(|q| q.set_avail_ring_address(None, lo))
+                .unwrap_or(()),
+            0x0a0 => self
+                .queue()
+                .map(|q| q.set_used_ring_address(lo, None))
+                .unwrap_or(()),
+            0x0a4 => self
+                .queue()
+                .map(|q| q.set_used_ring_address(None, lo))
+                .unwrap_or(()),
             _ => log::debug!("virtio-mmio: ignored write {offset:#x} = {v:#x}"),
         }
     }

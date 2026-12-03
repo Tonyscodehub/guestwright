@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use eframe::egui::{self, RichText};
-use gw_core::vmdef::{Boot, GuestOs};
+use gw_core::vmdef::{Boot, GuestOs, Chipset};
 
 pub fn heading(ui: &mut egui::Ui, title: &str, blurb: &str) {
     ui.label(RichText::new(title).size(18.0).strong());
@@ -135,6 +135,7 @@ pub struct BootForm {
     pub append: String,
     pub iso: String,
     pub secure_boot: bool,
+    pub chipset: Chipset,
 }
 
 impl BootForm {
@@ -147,6 +148,7 @@ impl BootForm {
             append: String::new(),
             iso: String::new(),
             secure_boot: os.is_windows(),
+            chipset: Chipset::Q35,
         }
     }
 
@@ -159,10 +161,11 @@ impl BootForm {
                 append: append.clone(),
                 ..Default::default()
             },
-            Boot::Uefi { iso, secure_boot } => Self {
+            Boot::Uefi { iso, secure_boot, chipset } => Self {
                 uefi: true,
                 iso: iso.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
                 secure_boot: *secure_boot,
+                chipset: *chipset,
                 ..Default::default()
             },
         }
@@ -171,7 +174,7 @@ impl BootForm {
     pub fn to_boot(&self) -> Boot {
         let opt = |s: &str| (!s.trim().is_empty()).then(|| PathBuf::from(s.trim()));
         if self.uefi {
-            Boot::Uefi { iso: opt(&self.iso), secure_boot: self.secure_boot }
+            Boot::Uefi { iso: opt(&self.iso), secure_boot: self.secure_boot, chipset: self.chipset }
         } else {
             Boot::DirectKernel {
                 kernel: PathBuf::from(self.kernel.trim()),
@@ -189,9 +192,22 @@ impl BootForm {
         ui.add_space(8.0);
         if self.uefi {
             path_picker(ui, "Install from ISO image:", &mut self.iso, Some(("Disc images", &["iso"])));
-            ui.checkbox(&mut self.secure_boot, "Enable Secure Boot");
+            ui.horizontal(|ui| {
+                ui.label("Chipset:");
+                egui::ComboBox::from_id_salt("chipset").selected_text(self.chipset.label()).show_ui(ui, |ui| {
+                    for c in [Chipset::Q35, Chipset::Pc] {
+                        ui.selectable_value(&mut self.chipset, c, c.label());
+                    }
+                });
+            });
+            ui.add_enabled_ui(self.chipset == Chipset::Q35, |ui| {
+                ui.checkbox(&mut self.secure_boot, "Enable Secure Boot");
+            });
+            if self.chipset == Chipset::Pc && self.secure_boot {
+                ui.colored_label(ui.visuals().warn_fg_color, "Secure Boot needs the Q35 chipset.");
+            }
             ui.add_space(6.0);
-            note(ui, "UEFI boot is in preview: the screen, keyboard and mouse work. The NVMe disk, CD drive and TPM the Windows installer needs come next.");
+            note(ui, "UEFI boot is in preview. Settings such as the boot order are kept in the VM's folder; Secure Boot uses Microsoft's keys.");
         } else {
             path_picker(ui, "Kernel (bzImage or vmlinux):", &mut self.kernel, None);
             unreadable_help(ui, &[self.kernel.as_str(), self.initrd.as_str()]);
@@ -263,8 +279,8 @@ mod tests {
         for b in [
             Boot::DirectKernel { kernel: "/k".into(), initrd: Some("/i".into()), append: "quiet".into() },
             Boot::DirectKernel { kernel: "/k".into(), initrd: None, append: String::new() },
-            Boot::Uefi { iso: Some("/w.iso".into()), secure_boot: true },
-            Boot::Uefi { iso: None, secure_boot: false },
+            Boot::Uefi { iso: Some("/w.iso".into()), secure_boot: true, chipset: Chipset::Q35 },
+            Boot::Uefi { iso: None, secure_boot: false, chipset: Chipset::Pc },
         ] {
             assert_eq!(BootForm::from_boot(&b).to_boot(), b);
         }

@@ -8,6 +8,10 @@ pub mod clipboard;
 pub mod codec;
 pub mod formats;
 pub mod protocol;
+pub mod serial;
+pub mod surfaces;
+pub mod textsync;
+pub mod tiles;
 pub mod windows;
 
 pub use protocol::{Endpoint, Message};

@@ -28,6 +28,8 @@ pub struct FwCfg {
     offset: usize,
     items: BTreeMap<u16, Vec<u8>>,
     files: Vec<(String, u16, usize)>,
+    /// Files firmware has opened, logged once each to show how far it got.
+    seen: std::collections::HashSet<u16>,
 }
 
 impl FwCfg {
@@ -35,7 +37,8 @@ impl FwCfg {
         let mut f = Self::default();
         f.items.insert(SIGNATURE, b"QEMU".to_vec());
         // Bit 0: traditional I/O interface. No DMA (bit 1).
-        f.items.insert(INTERFACE_VERSION, 1u32.to_le_bytes().to_vec());
+        f.items
+            .insert(INTERFACE_VERSION, 1u32.to_le_bytes().to_vec());
         f.rebuild_dir();
         f
     }
@@ -108,6 +111,11 @@ impl BusDevice for FwCfg {
             b[..data.len().min(2)].copy_from_slice(&data[..data.len().min(2)]);
             self.selector = u16::from_le_bytes(b);
             self.offset = 0;
+            if self.seen.insert(self.selector) {
+                if let Some((name, _, _)) = self.files.iter().find(|f| f.1 == self.selector) {
+                    log::info!("firmware: reading {name}");
+                }
+            }
         }
         // Writes to the data port are ignored (deprecated in QEMU too).
     }
@@ -189,7 +197,8 @@ mod tests {
             let sel = u16::from_be_bytes(read(f, 2).try_into().unwrap());
             read(f, 2);
             let n = read(f, NAME_LEN);
-            let n = String::from_utf8_lossy(&n[..n.iter().position(|c| *c == 0).unwrap()]).into_owned();
+            let n =
+                String::from_utf8_lossy(&n[..n.iter().position(|c| *c == 0).unwrap()]).into_owned();
             if n == name {
                 return Some((sel, size));
             }
@@ -206,7 +215,10 @@ mod tests {
         assert_eq!(size, 20);
         select(&mut f, sel);
         let e = read(&mut f, 20);
-        assert_eq!(u64::from_le_bytes(e[8..16].try_into().unwrap()), 0x8000_0000);
+        assert_eq!(
+            u64::from_le_bytes(e[8..16].try_into().unwrap()),
+            0x8000_0000
+        );
         assert_eq!(u32::from_le_bytes(e[16..20].try_into().unwrap()), 1);
         assert_eq!(find(&mut f, "etc/acpi/rsdp").map(|x| x.1), Some(36));
         assert!(find(&mut f, "bootorder").is_none());

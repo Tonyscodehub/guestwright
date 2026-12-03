@@ -64,7 +64,12 @@ impl PmFunction {
         // Bit 0 of PMBA reads 1: it's an I/O space base.
         config.set_register(PMBA, base as u32 | 1, PMBA_MASK);
         config.set_register(PMREGMISC, PMIOSE, PMIOSE);
-        let mut f = Self { config, io, pm, mapped: None };
+        let mut f = Self {
+            config,
+            io,
+            pm,
+            mapped: None,
+        };
         f.sync();
         f
     }
@@ -138,7 +143,11 @@ mod tests {
         let f = PmFunction::new(io.clone(), Arc::new(Mutex::new(Marker)), 0x600);
         assert_eq!(f.base(), Some(0x600));
         assert_eq!(f.config().read(PMBA), 0x601);
-        assert_eq!(f.config().read(PMREGMISC) & 1, 1, "OVMF sees PMIOSE set and skips setup");
+        assert_eq!(
+            f.config().read(PMREGMISC) & 1,
+            1,
+            "OVMF sees PMIOSE set and skips setup"
+        );
         let mut b = [0u8];
         assert!(io.read(0x608, &mut b));
         assert_eq!(b[0], 0x5a);

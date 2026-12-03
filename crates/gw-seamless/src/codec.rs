@@ -24,6 +24,15 @@ pub fn encode(msg: &Message) -> Result<Vec<u8>, CodecError> {
     Ok(out)
 }
 
+/// One message's bytes, unframed (for carrying inside another framing).
+pub fn to_bytes(msg: &Message) -> Option<Vec<u8>> {
+    postcard::to_allocvec(msg).ok()
+}
+
+pub fn from_bytes(b: &[u8]) -> Option<Message> {
+    postcard::from_bytes(b).ok()
+}
+
 /// Accumulates bytes from a stream and yields whole messages.
 #[derive(Default)]
 pub struct Decoder {

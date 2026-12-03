@@ -50,9 +50,9 @@ fn vendor_cap(kind: u8, offset: u32, length: u32, extra: Option<u32>) -> Vec<u8>
 /// PCI class for each virtio device type.
 fn class_for(device_type: u32) -> u32 {
     match device_type {
-        1 => 0x02_0000,  // network controller
-        2 => 0x01_8000,  // mass storage, other
-        _ => 0xff_0000,  // unassigned
+        1 => 0x02_0000, // network controller
+        2 => 0x01_8000, // mass storage, other
+        _ => 0xff_0000, // unassigned
     }
 }
 
@@ -72,14 +72,29 @@ pub struct VirtioPci {
 }
 
 impl VirtioPci {
-    pub fn new(device: Box<dyn VirtioDevice>, mem: GuestMemoryMmap, interrupt: Arc<Interrupt>) -> Self {
+    pub fn new(
+        device: Box<dyn VirtioDevice>,
+        mem: GuestMemoryMmap,
+        interrupt: Arc<Interrupt>,
+    ) -> Self {
         let kind = device.device_type();
-        let mut config = ConfigSpace::new(VENDOR, DEVICE_BASE + kind as u16, class_for(kind), 1, (VENDOR, 0x1100));
+        let mut config = ConfigSpace::new(
+            VENDOR,
+            DEVICE_BASE + kind as u16,
+            class_for(kind),
+            1,
+            (VENDOR, 0x1100),
+        );
         config.add_mem_bar(0, BAR_SIZE);
         config.add_capability(&vendor_cap(CAP_COMMON, COMMON as u32, 0x38, None));
         config.add_capability(&vendor_cap(CAP_ISR, ISR as u32, 4, None));
         config.add_capability(&vendor_cap(CAP_DEVICE, DEVICE_CFG as u32, 0x1000, None));
-        config.add_capability(&vendor_cap(CAP_NOTIFY, NOTIFY as u32, 0x1000, Some(NOTIFY_MULTIPLIER)));
+        config.add_capability(&vendor_cap(
+            CAP_NOTIFY,
+            NOTIFY as u32,
+            0x1000,
+            Some(NOTIFY_MULTIPLIER),
+        ));
         let queues = device
             .queue_max_sizes()
             .iter()
@@ -134,7 +149,9 @@ impl VirtioPci {
         let mut v = v;
         if v & STATUS_FEATURES_OK != 0 && self.status & STATUS_FEATURES_OK == 0 {
             let offered = self.device.features();
-            if self.driver_features & !offered != 0 || self.driver_features & VIRTIO_F_VERSION_1 == 0 {
+            if self.driver_features & !offered != 0
+                || self.driver_features & VIRTIO_F_VERSION_1 == 0
+            {
                 log::warn!("virtio-pci: driver negotiated unsupported features");
                 v &= !STATUS_FEATURES_OK;
             } else {
@@ -142,9 +159,14 @@ impl VirtioPci {
             }
         }
         self.status = v;
-        if !self.activated && v & STATUS_DRIVER_OK != 0 && v & STATUS_FAILED == 0 && v & STATUS_FEATURES_OK != 0 {
+        if !self.activated
+            && v & STATUS_DRIVER_OK != 0
+            && v & STATUS_FAILED == 0
+            && v & STATUS_FEATURES_OK != 0
+        {
             self.activated = true;
-            self.device.activate(self.mem.clone(), self.interrupt.clone());
+            self.device
+                .activate(self.mem.clone(), self.interrupt.clone());
         }
     }
 
@@ -191,8 +213,13 @@ impl VirtioPci {
             0x00 => self.device_feature_select = v as u32,
             0x08 => self.driver_feature_select = v as u32,
             0x0c => match self.driver_feature_select {
-                0 => self.driver_features = (self.driver_features & !0xffff_ffff) | (v & 0xffff_ffff),
-                1 => self.driver_features = (self.driver_features & 0xffff_ffff) | (v & 0xffff_ffff) << 32,
+                0 => {
+                    self.driver_features = (self.driver_features & !0xffff_ffff) | (v & 0xffff_ffff)
+                }
+                1 => {
+                    self.driver_features =
+                        (self.driver_features & 0xffff_ffff) | (v & 0xffff_ffff) << 32
+                }
                 _ => {}
             },
             0x10 | 0x1a => {} // MSI-X vectors: not supported yet, reads say NO_VECTOR
@@ -208,12 +235,30 @@ impl VirtioPci {
                     q.set_ready(v == 1)
                 }
             }
-            0x20 => self.queue().map(|q| q.set_desc_table_address(lo, hi)).unwrap_or(()),
-            0x24 => self.queue().map(|q| q.set_desc_table_address(None, lo)).unwrap_or(()),
-            0x28 => self.queue().map(|q| q.set_avail_ring_address(lo, hi)).unwrap_or(()),
-            0x2c => self.queue().map(|q| q.set_avail_ring_address(None, lo)).unwrap_or(()),
-            0x30 => self.queue().map(|q| q.set_used_ring_address(lo, hi)).unwrap_or(()),
-            0x34 => self.queue().map(|q| q.set_used_ring_address(None, lo)).unwrap_or(()),
+            0x20 => self
+                .queue()
+                .map(|q| q.set_desc_table_address(lo, hi))
+                .unwrap_or(()),
+            0x24 => self
+                .queue()
+                .map(|q| q.set_desc_table_address(None, lo))
+                .unwrap_or(()),
+            0x28 => self
+                .queue()
+                .map(|q| q.set_avail_ring_address(lo, hi))
+                .unwrap_or(()),
+            0x2c => self
+                .queue()
+                .map(|q| q.set_avail_ring_address(None, lo))
+                .unwrap_or(()),
+            0x30 => self
+                .queue()
+                .map(|q| q.set_used_ring_address(lo, hi))
+                .unwrap_or(()),
+            0x34 => self
+                .queue()
+                .map(|q| q.set_used_ring_address(None, lo))
+                .unwrap_or(()),
             _ => log::debug!("virtio-pci: ignored common write {off:#x}"),
         }
     }
@@ -372,7 +417,11 @@ mod tests {
         let mut got = [0u8; 4];
         mem.read_slice(&mut got, GuestAddress(0x5000)).unwrap();
         assert_eq!(&got, b"PCI!");
-        assert_eq!(mem.read_obj::<u8>(GuestAddress(0x6000)).unwrap(), 0, "status OK");
+        assert_eq!(
+            mem.read_obj::<u8>(GuestAddress(0x6000)).unwrap(),
+            0,
+            "status OK"
+        );
         assert!(d.interrupt_pending());
         assert_eq!(r(&mut d, ISR, 1), 1, "used-ring interrupt");
         assert!(!d.interrupt_pending(), "ISR read clears it");

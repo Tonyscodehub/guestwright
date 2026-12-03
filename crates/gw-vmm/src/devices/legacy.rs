@@ -174,38 +174,47 @@ impl RtcState {
 }
 
 /// Run the RTC's interrupt clock on its own thread.
-pub fn spawn_rtc_timer(rtc: Arc<RtcState>, irq: Arc<LevelIrq>, control: Arc<crate::VmControl>) -> std::io::Result<()> {
+pub fn spawn_rtc_timer(
+    rtc: Arc<RtcState>,
+    irq: Arc<LevelIrq>,
+    control: Arc<crate::VmControl>,
+) -> std::io::Result<()> {
     *rtc.irq.lock().unwrap() = Some(irq);
-    std::thread::Builder::new().name("rtc".into()).spawn(move || {
-        use std::time::{Duration, Instant};
-        let mut next = Instant::now();
-        let mut next_second = Instant::now() + Duration::from_secs(1);
-        while !control.should_exit() {
-            let now = Instant::now();
-            if now >= next_second {
-                rtc.update_tick();
-                next_second += Duration::from_secs(1);
-            }
-            match rtc.periodic_hz() {
-                Some(hz) => {
-                    let period = Duration::from_nanos(1_000_000_000 / hz as u64);
-                    if now >= next {
-                        rtc.periodic_tick();
-                        next += period;
-                        // Don't try to catch up after a long stall.
-                        if Instant::now() > next + period * 4 {
-                            next = Instant::now() + period;
+    std::thread::Builder::new()
+        .name("rtc".into())
+        .spawn(move || {
+            use std::time::{Duration, Instant};
+            let mut next = Instant::now();
+            let mut next_second = Instant::now() + Duration::from_secs(1);
+            while !control.should_exit() {
+                let now = Instant::now();
+                if now >= next_second {
+                    rtc.update_tick();
+                    next_second += Duration::from_secs(1);
+                }
+                match rtc.periodic_hz() {
+                    Some(hz) => {
+                        let period = Duration::from_nanos(1_000_000_000 / hz as u64);
+                        if now >= next {
+                            rtc.periodic_tick();
+                            next += period;
+                            // Don't try to catch up after a long stall.
+                            if Instant::now() > next + period * 4 {
+                                next = Instant::now() + period;
+                            }
                         }
+                        std::thread::sleep(
+                            next.saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(10)),
+                        );
                     }
-                    std::thread::sleep(next.saturating_duration_since(Instant::now()).min(Duration::from_millis(10)));
-                }
-                None => {
-                    next = Instant::now();
-                    std::thread::sleep(Duration::from_millis(10));
+                    None => {
+                        next = Instant::now();
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
             }
-        }
-    })?;
+        })?;
     Ok(())
 }
 
@@ -288,7 +297,10 @@ impl BusDevice for Cmos {
                 match i {
                     0x0a => self.rtc.reg_a.store(data[0] & 0x7f, Ordering::SeqCst),
                     // Keep 24-hour mode; SET just pauses updates, which we don't model.
-                    0x0b => self.rtc.reg_b.store((data[0] & !REG_B_SET) | 0x02, Ordering::SeqCst),
+                    0x0b => self
+                        .rtc
+                        .reg_b
+                        .store((data[0] & !REG_B_SET) | 0x02, Ordering::SeqCst),
                     // Clock registers are read-only from the guest's point of view.
                     _ if i > 0x0d && i != 0x32 => self.nvram[i] = data[0],
                     _ => {}
@@ -394,7 +406,12 @@ mod tests {
         rtc.reg_b.store(0x42, Ordering::SeqCst);
         rtc.reg_a.store(0x26, Ordering::SeqCst);
         let control = Arc::new(crate::VmControl::new().unwrap());
-        spawn_rtc_timer(rtc.clone(), Arc::new(LevelIrq::disconnected()), control.clone()).unwrap();
+        spawn_rtc_timer(
+            rtc.clone(),
+            Arc::new(LevelIrq::disconnected()),
+            control.clone(),
+        )
+        .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert_ne!(rtc.take_flags() & REG_C_PF, 0);
         control.request_stop();
