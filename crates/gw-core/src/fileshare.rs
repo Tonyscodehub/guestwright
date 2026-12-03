@@ -35,6 +35,9 @@ pub struct FileShare {
     /// setting up again), whether or not it's in use.
     #[serde(default)]
     pub files_ready: bool,
+    /// Which `SAMBA_VERSION` set Samba up.
+    #[serde(default)]
+    pub samba_version: u32,
 }
 
 impl FileShare {
@@ -51,6 +54,16 @@ fn default_drive() -> String {
 fn default_files_drive() -> String {
     "M:".into()
 }
+
+/// What Windows never sees (by name, anywhere in a share): SSH and GPG keys,
+/// password stores, browser and mail profiles, cloud and cluster
+/// credentials, and app settings and data (Guestwright's own among them:
+/// every VM's disk and TPM, and this share's password).
+pub const VETO: &str = "/.ssh/.gnupg/.pki/.password-store/.mozilla/.thunderbird/.aws/.azure/.kube/.docker/.netrc/.git-credentials/.config/.local/.cache/";
+
+/// Samba settings as Guestwright writes them now; older ones need setting
+/// up again (the Manager says so).
+pub const SAMBA_VERSION: u32 = 2;
 
 /// The whole-filesystem share's name for `user`.
 pub fn files_share_name(user: &str) -> String {
@@ -133,7 +146,7 @@ pub fn to_guest_path(host: &Path, fs: &FileShare) -> Option<String> {
 pub fn samba_section(user: &str, home: &Path) -> String {
     let one = |name: String, what: &str, path: &str| {
         format!(
-            "[{name}]\n   comment = {user}'s {what}, for Guestwright VMs\n   path = {path}\n   valid users = {user}\n   force user = {user}\n   read only = no\n   browseable = no\n   # Only this computer: VMs reach it through passt, from loopback.\n   hosts allow = 127.0.0.1 ::1\n   hosts deny = ALL\n"
+            "[{name}]\n   comment = {user}'s {what}, for Guestwright VMs\n   path = {path}\n   valid users = {user}\n   force user = {user}\n   read only = no\n   browseable = no\n   # Only this computer: VMs reach it through passt, from loopback.\n   hosts allow = 127.0.0.1 ::1\n   hosts deny = ALL\n   # Never to Windows: keys, passwords, browser profiles, app settings\n   # (the VMs' own disks among them).\n   veto files = {VETO}\n   hide dot files = yes\n"
         )
     };
     format!(
@@ -202,6 +215,7 @@ mod tests {
             files_share: None,
             files_drive: "Z:".into(),
             files_ready: false,
+            samba_version: SAMBA_VERSION,
         }
     }
 
@@ -231,6 +245,9 @@ mod tests {
         assert_eq!(c.matches("[guestwright-tony]").count(), 1);
         assert_eq!(c.matches("[guestwright-tony-files]").count(), 1);
         assert!(c.contains("path = /\n"));
+        // Keys and app data stay out of Windows, in both shares.
+        assert!(c.matches("veto files = /.ssh/").count() >= 2);
+        assert!(VETO.contains("/.local/") && VETO.contains("/.config/"));
         assert!(c.contains("path = /data/tony") && !c.contains("path = /home/tony"));
         assert!(c.contains("[guestwright-amy]"));
         let d = merge_sections(&c, "tony", None);

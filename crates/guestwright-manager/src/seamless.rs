@@ -540,7 +540,14 @@ pub fn window_ui(ui: &mut egui::Ui, disp: &mut DisplayView, vm: &mut VmSeamless,
     let pointer = vm.pointer;
     // An app's own pointer, as a texture (made again when it changes).
     if let Some((_, _, w, h, bgra, n)) = &vm.custom_pointer {
-        if vm.pointer_tex.as_ref().is_none_or(|t| t.0 != *n) && bgra.len() == *w as usize * *h as usize * 4 {
+        // (A pointer: small, and the size the guest says.)
+        if vm.pointer_tex.as_ref().is_none_or(|t| t.0 != *n)
+            && *w > 0
+            && *h > 0
+            && *w <= 256
+            && *h <= 256
+            && bgra.len() == *w as usize * *h as usize * 4
+        {
             let px: Vec<Color32> = bgra.chunks_exact(4).map(|p| Color32::from_rgba_unmultiplied(p[2], p[1], p[0], p[3])).collect();
             let img = ColorImage::new([*w as usize, *h as usize], px);
             vm.pointer_tex = Some((*n, ctx.load_texture("seamless-pointer", img, TextureOptions::NEAREST)));

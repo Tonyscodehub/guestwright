@@ -97,6 +97,13 @@ pub struct Picture {
 
 /// Take in a `WindowTiles` message.
 pub fn take_tiles(pictures: &mut HashMap<u64, Picture>, id: u64, width: u32, height: u32, frame: u64, base: u64, tiles: &[gw_seamless::protocol::Tile]) {
+    // Sizes come from the guest: nothing absurd, and not too many windows.
+    if width == 0 || height == 0 || width > gw_seamless::tiles::MAX_SIDE || height > gw_seamless::tiles::MAX_SIDE {
+        return;
+    }
+    if !pictures.contains_key(&id) && pictures.len() >= 256 {
+        return;
+    }
     let size = width as usize * height as usize * 4;
     let p = pictures.entry(id).or_insert_with(|| Picture { width: 0, height: 0, bgra: vec![], frame: 0, version: 0, needs_whole: false });
     if base == 0 {

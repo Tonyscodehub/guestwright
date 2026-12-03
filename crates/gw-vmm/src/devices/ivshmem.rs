@@ -35,12 +35,14 @@ impl SharedMem {
     pub fn create(path: Option<&Path>, len: usize) -> std::io::Result<Self> {
         let file = match path {
             Some(p) => {
+                use std::os::unix::fs::OpenOptionsExt;
                 let tmp = p.with_extension(format!("new-{}", std::process::id()));
                 let f = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
                     .truncate(true)
+                    .mode(0o600)
                     .open(&tmp)?;
                 f.set_len(len as u64)?;
                 std::fs::rename(&tmp, p)?;

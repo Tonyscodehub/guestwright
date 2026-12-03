@@ -90,14 +90,24 @@ pub fn now_secs() -> u64 {
 
 /// Create a sparse raw disk image (takes no space until written).
 pub fn create_disk(path: &Path, gib: u64) -> std::io::Result<()> {
-    let f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Only the user: it's everything in the VM.
+    let f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
     f.set_len(gib << 30)
 }
 
 impl Library {
     pub fn open(root: impl Into<PathBuf>) -> std::io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
         let root = root.into();
         std::fs::create_dir_all(&root)?;
+        // The VMs' disks, TPMs and logs are the user's alone, whatever the
+        // home folder's own permissions.
+        if let Ok(m) = std::fs::metadata(&root) {
+            if m.permissions().mode() & 0o077 != 0 {
+                let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+            }
+        }
         Ok(Self { root })
     }
 
@@ -187,6 +197,8 @@ mod tests {
             notes: String::new(),
             created: 0,
             start_with_desktop: false,
+            reach_host: false,
+            share_clipboard: true,
         }
     }
 

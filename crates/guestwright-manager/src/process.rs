@@ -86,7 +86,8 @@ fn open_log_file(path: &Path) -> Option<std::fs::File> {
     if std::fs::metadata(path).is_ok_and(|m| m.len() > 5 << 20) {
         let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
-    std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path).ok()
 }
 
 fn push_log(log: &Mutex<Vec<String>>, line: String) {
@@ -481,7 +482,10 @@ pub fn start_detached(binary: &Path, vm_dir: &Path, id: &str, screen: Option<(u3
     let (shm, sock) = runtime_paths(id);
     let mut log_file = open_log_file(&vm_dir.join(LOG_FILE)).ok_or_else(|| std::io::Error::other("can't open the VM's log"))?;
     let _ = writeln!(log_file, "---- starting ----");
-    let console = std::fs::File::create(console_path(id))?;
+    let console = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(console_path(id))?
+    };
     let mut cmd = Command::new(binary);
     cmd.arg("run")
         .arg("--vm")

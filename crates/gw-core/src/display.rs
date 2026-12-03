@@ -102,7 +102,34 @@ pub fn runtime_dir() -> std::path::PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_dir())
-        .unwrap_or_else(std::env::temp_dir)
+        .unwrap_or_else(private_temp_dir)
+}
+
+/// Without a runtime folder (no desktop login: ssh, sudo -u), a folder of our
+/// own in the temp folder, that only we can get into, rather than the
+/// shared temp folder itself, where other users could read a VM's screen.
+fn private_temp_dir() -> std::path::PathBuf {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    // SAFETY: getuid(2) has no failure mode.
+    let uid = unsafe { libc::getuid() };
+    let dir = std::env::temp_dir().join(format!("guestwright-{uid}"));
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    // Only if it's really ours (not a link or folder someone else planted).
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() && m.uid() == uid => {
+            if m.mode() & 0o077 != 0 {
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            dir
+        }
+        // Someone else's: use one in our home folder instead.
+        _ => {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+            let ours = home.join(".cache").join("guestwright").join("run");
+            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&ours);
+            ours
+        }
+    }
 }
 
 /// Messages on the control socket (Manager → VMM). Each is a type byte, a

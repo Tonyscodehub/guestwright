@@ -196,6 +196,23 @@ impl Settings {
                      Switching it on or off resets the VM's UEFI settings (such as the boot order) the next time it starts.",
                 );
                 forms::note(ui, "The TPM is provided by swtpm on the host and its state is kept in the VM's folder.");
+                ui.add_space(10.0);
+                ui.checkbox(&mut self.edit.share_clipboard, "Share the clipboard");
+                forms::note(
+                    ui,
+                    "Copy in one, paste in the other, both ways. Anything you copy on this computer – a password from \
+                     your password manager, say – reaches the VM too; turn this off for a VM you don't trust with that. \
+                     Takes effect when the VM next starts.",
+                );
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.edit.reach_host, "Reach services on this computer");
+                forms::note(
+                    ui,
+                    "Off (recommended): the VM can reach the internet and your network, but on this computer only what \
+                     Guestwright needs – your shared files, name lookups, and the Guest Tools' link. On: it can also reach \
+                     anything here that only listens to this computer (a dev server, a database, an admin page), which \
+                     usually trusts its visitors to be your own programs.",
+                );
             }
             Page::Memory => {
                 forms::heading(ui, "Memory", "");

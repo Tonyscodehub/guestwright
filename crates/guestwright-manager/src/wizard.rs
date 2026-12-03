@@ -89,6 +89,8 @@ impl Wizard {
             notes: String::new(),
             created: 0,
             start_with_desktop: false,
+            reach_host: false,
+            share_clipboard: true,
         };
         let new_disk = (self.disk == DiskChoice::New).then_some(self.disk_gib);
         (def, new_disk)

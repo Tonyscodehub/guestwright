@@ -188,6 +188,7 @@ fn config_from_def(dir: &std::path::Path) -> anyhow::Result<VmConfig> {
             if std::env::var("GUESTWRIGHT_NET").map_or(true, |v| v != "0") {
                 config.net = Some(gw_vmm::devices::net::mac_for(&dir.to_string_lossy()));
             }
+            config.reach_host = def.reach_host || std::env::var("GUESTWRIGHT_REACH_HOST").is_ok_and(|v| v == "1");
             config.uuid = gw_vmm::devices::net::uuid_for(&dir.to_string_lossy());
             // UEFI guests get a display; the Manager tells us where to share it.
             config.display = Some(std::env::var_os("GUESTWRIGHT_DISPLAY").map(std::path::PathBuf::from));
@@ -252,6 +253,7 @@ fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
             tpm: args.tpm_state,
             usb_tablet: args.usb_tablet,
             net: args.net.then(|| gw_vmm::devices::net::mac_for("guestwright-cli")),
+            reach_host: std::env::var("GUESTWRIGHT_REACH_HOST").is_ok_and(|v| v == "1"),
             machine: Machine::Pc,
             smm: false,
             uuid: [0; 16],
@@ -383,6 +385,8 @@ mod tests {
             notes: String::new(),
             created: 0,
             start_with_desktop: false,
+            reach_host: false,
+            share_clipboard: true,
         }
         .save(&d)
         .unwrap();

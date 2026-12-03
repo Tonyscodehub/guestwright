@@ -127,6 +127,13 @@ pub struct VmDef {
     /// Start in the background when the user logs in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start_with_desktop: bool,
+    /// Let the guest reach any service on this computer, not just the ones
+    /// Guestwright needs (Samba, DNS, the Guest Tools' link).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reach_host: bool,
+    /// Copy and paste between the VM and this computer, both ways.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub share_clipboard: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -238,6 +245,8 @@ mod tests {
             notes: String::new(),
             created: 0,
             start_with_desktop: false,
+            reach_host: false,
+            share_clipboard: true,
         }
     }
 
@@ -284,4 +293,12 @@ mod tests {
         assert_eq!(VmDef::resolve(dir, Path::new("d.img")), PathBuf::from("/vms/a/d.img"));
         assert_eq!(VmDef::resolve(dir, Path::new("/x/d.img")), PathBuf::from("/x/d.img"));
     }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_yes(b: &bool) -> bool {
+    *b
 }

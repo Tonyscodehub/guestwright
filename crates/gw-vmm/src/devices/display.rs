@@ -112,11 +112,14 @@ impl SharedFb {
             // shrinking a mapped file kills the reader with SIGBUS.
             Some(p) => {
                 let tmp = p.with_extension(format!("new-{}", std::process::id()));
+                use std::os::unix::fs::OpenOptionsExt;
+                // Only the user: it's what's on the VM's screen.
                 let f = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
                     .truncate(true)
+                    .mode(0o600)
                     .open(&tmp)?;
                 f.set_len(FILE_SIZE as u64)?;
                 std::fs::rename(&tmp, p)?;

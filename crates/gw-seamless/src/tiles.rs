@@ -41,7 +41,14 @@ pub fn diff(prev: Option<&[u8]>, cur: &[u8], width: u32, height: u32) -> Vec<Til
 }
 
 /// Draw `tiles` into `img` (`width * height` BGRA). False if any didn't fit.
+/// The largest window picture we'll take (each side, in pixels): beyond any
+/// screen, and within what graphics cards take as one texture.
+pub const MAX_SIDE: u32 = 8192;
+
 pub fn apply(img: &mut [u8], width: u32, height: u32, tiles: &[Tile]) -> bool {
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return false;
+    }
     let stride = width as usize * 4;
     if img.len() != stride * height as usize {
         return false;
@@ -51,10 +58,17 @@ pub fn apply(img: &mut [u8], width: u32, height: u32, tiles: &[Tile]) -> bool {
         if x + w > width || y + h > height {
             return false;
         }
-        let Ok(px) = lz4_flex::decompress_size_prepended(&t.lz4) else { return false };
+        // The size the guest claims comes first: check it before making
+        // room (or a few bytes could ask for gigabytes).
         let row = w as usize * 4;
-        if px.len() != row * h as usize {
+        let want = row * h as usize;
+        if t.lz4.len() < 4 || u32::from_le_bytes(t.lz4[..4].try_into().unwrap()) as usize != want {
             return false;
+        }
+        let mut px = vec![0u8; want];
+        match lz4_flex::decompress_into(&t.lz4[4..], &mut px) {
+            Ok(n) if n == want => {}
+            _ => return false,
         }
         for r in 0..h as usize {
             let dst = (y as usize + r) * stride + x as usize * 4;
@@ -70,6 +84,22 @@ mod tests {
 
     fn picture(w: u32, h: u32, seed: u8) -> Vec<u8> {
         (0..w * h * 4).map(|i| (i as u8).wrapping_mul(seed)).collect()
+    }
+
+    #[test]
+    fn a_tile_claiming_to_be_huge_is_refused_before_making_room() {
+        let mut img = vec![0u8; 64 * 64 * 4];
+        // 4 GB claimed, a few bytes sent.
+        let mut lz4 = u32::MAX.to_le_bytes().to_vec();
+        lz4.extend([0x10, 0x00]);
+        let bomb = Tile { x: 0, y: 0, w: 64, h: 64, lz4 };
+        assert!(!apply(&mut img, 64, 64, &[bomb]));
+        // The right size claimed, too little data.
+        let mut lz4 = ((64 * 64 * 4) as u32).to_le_bytes().to_vec();
+        lz4.extend([0x10, 0x00]);
+        assert!(!apply(&mut img, 64, 64, &[Tile { x: 0, y: 0, w: 64, h: 64, lz4 }]));
+        // Too big a picture at all.
+        assert!(!apply(&mut [], MAX_SIDE + 1, 1, &[]));
     }
 
     #[test]

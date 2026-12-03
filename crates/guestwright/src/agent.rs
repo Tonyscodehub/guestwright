@@ -184,14 +184,26 @@ enum ClipCmd {
     Set(String),
 }
 
-/// A random token for the fast link.
-fn token() -> String {
-    use std::io::Read;
+/// A random token for the fast link (none if the system can't give us
+/// randomness: then there's no fast link, rather than a guessable one).
+fn token() -> Option<String> {
     let mut b = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
+    let mut got = 0;
+    while got < b.len() {
+        // SAFETY: getrandom(2) into the rest of our buffer.
+        let n = unsafe { libc::getrandom(b[got..].as_mut_ptr().cast(), b.len() - got, 0) };
+        if n <= 0 {
+            log::warn!("agent: no randomness for the fast link's token; using the serial link only");
+            return None;
+        }
+        got += n as usize;
     }
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    Some(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Equal, taking the same time whatever the bytes (for the token).
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Listen for the agent's fast link on the host's loopback (passt hands the
@@ -206,7 +218,9 @@ fn fast_link(shared: Arc<Mutex<Shared>>, clip: Sender<ClipCmd>) -> Option<(u16, 
         }
     };
     let port = listener.local_addr().ok()?.port();
-    let tok = token();
+    // The guest may reach this port on this computer (see net::HostGuard).
+    gw_vmm::devices::net::FAST_LINK_PORT.store(port, std::sync::atomic::Ordering::Relaxed);
+    let tok = token()?;
     let want = format!("GW1 {tok}");
     let _ = std::thread::Builder::new().name("agent-fast".into()).spawn(move || {
         for conn in listener.incoming().flatten() {
@@ -218,7 +232,7 @@ fn fast_link(shared: Arc<Mutex<Shared>>, clip: Sender<ClipCmd>) -> Option<(u16, 
             while line.len() < 80 && r.read_exact(&mut byte).is_ok() && byte[0] != b'\n' {
                 line.push(byte[0]);
             }
-            if line != want.as_bytes() {
+            if !same(&line, want.as_bytes()) {
                 log::warn!("agent: refused a fast-link connection without the right token");
                 continue;
             }
@@ -261,6 +275,9 @@ fn fast_link(shared: Arc<Mutex<Shared>>, clip: Sender<ClipCmd>) -> Option<(u16, 
 }
 
 pub fn spawn(port: AgentPort, control: Arc<VmControl>, vm_dir: Option<PathBuf>, fast: bool) -> AgentHandle {
+    // Per VM (Settings ▸ Security), or GUESTWRIGHT_CLIPBOARD=0.
+    let clipboard_on = std::env::var("GUESTWRIGHT_CLIPBOARD").map_or(true, |v| v != "0")
+        && vm_dir.as_ref().and_then(|d| gw_core::vmdef::VmDef::load(d).ok()).is_none_or(|d| d.share_clipboard);
     let (serial_port, from_guest) = port;
     let shared = Arc::new(Mutex::new(Shared {
         out: VecDeque::new(),
@@ -278,7 +295,6 @@ pub fn spawn(port: AgentPort, control: Arc<VmControl>, vm_dir: Option<PathBuf>, 
         tcp: None,
     }));
     let handle = AgentHandle(shared.clone());
-    let clipboard_on = std::env::var("GUESTWRIGHT_CLIPBOARD").map_or(true, |v| v != "0");
     let (clip_tx, clip_rx) = mpsc::channel::<ClipCmd>();
     // GUESTWRIGHT_FASTLINK=0 keeps everything on the serial link.
     if fast && std::env::var("GUESTWRIGHT_FASTLINK").map_or(true, |v| v != "0") {
@@ -429,6 +445,8 @@ fn on_message(shared: &Mutex<Shared>, clip: &Sender<ClipCmd>, msg: Message) {
             return;
         }
         Message::Log(text) => {
+            // One line, of text: the guest can't forge other log lines.
+            let text: String = text.chars().take(2000).map(|c| if c.is_control() { ' ' } else { c }).collect();
             log::info!("agent: {text}");
             return;
         }

@@ -300,6 +300,11 @@ impl Swtpm {
     /// Start swtpm with its state in `state_dir` (created if needed).
     pub fn spawn(state_dir: &Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(state_dir)?;
+        {
+            // Its keys (BitLocker's, Windows Hello's): the user's alone.
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700));
+        }
         // Sockets beside the state: Ubuntu's AppArmor profile for swtpm lets
         // it use files under $HOME and /tmp, but not $XDG_RUNTIME_DIR. Unix
         // socket paths are limited to 107 bytes, so long folders use /tmp.
@@ -322,9 +327,9 @@ impl Swtpm {
             .arg("--tpmstate")
             .arg(format!("dir={}", state_dir.display()))
             .arg("--server")
-            .arg(format!("type=unixio,path={}", socket.display()))
+            .arg(format!("type=unixio,path={},mode=0600", socket.display()))
             .arg("--ctrl")
-            .arg(format!("type=unixio,path={}", ctrl.display()))
+            .arg(format!("type=unixio,path={},mode=0600", ctrl.display()))
             // Ready straight away; firmware's own TPM2_Startup then gets
             // TPM_RC_INITIALIZE, which firmware accepts.
             .arg("--flags")

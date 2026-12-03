@@ -97,6 +97,9 @@ pub struct VmConfig {
     pub usb_tablet: bool,
     /// An Intel e1000 network card with this MAC address, on passt.
     pub net: Option<[u8; 6]>,
+    /// Let the guest reach any service on this computer (otherwise only
+    /// Samba, DNS and the Guest Tools' link: see `net::HostGuard`).
+    pub reach_host: bool,
     /// A second serial port (COM2) for the guest agent; its bytes are
     /// handed out by `Vm::take_agent_port`.
     pub agent: bool,
@@ -136,6 +139,7 @@ impl Default for VmConfig {
             tpm: None,
             usb_tablet: false,
             net: None,
+            reach_host: false,
             machine: Machine::Pc,
             smm: false,
             uuid: [0; 16],
@@ -925,7 +929,11 @@ impl Vm {
             }
             let rx = nic.clone();
             let down = nic.clone();
+            if config.reach_host {
+                log::info!("network: the guest may reach any service on this computer");
+            }
             match crate::devices::net::Passt::spawn(
+                Arc::new(crate::devices::net::HostGuard::new(config.reach_host)),
                 move |frame| rx.lock().unwrap().receive(frame),
                 move || down.lock().unwrap().set_link(false),
             ) {

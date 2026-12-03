@@ -294,6 +294,7 @@ impl ShareWindow {
             files_drive: self.files_drive.clone(),
             // Setting up always adds both shares to Samba.
             files_ready: true,
+            samba_version: fileshare::SAMBA_VERSION,
         };
         fileshare::save(&fs).map_err(|e| format!("couldn't save the share's details: {e}"))
     }
@@ -396,7 +397,10 @@ impl ShareWindow {
                         // Already set up: changes take effect straight away,
                         // unless they need Samba changed.
                         let changed = before != (self.everything, self.drive.clone(), self.files_drive.clone());
-                        let needs_setup = current.as_ref().is_some_and(|c| self.everything && !c.can_share_everything());
+                        // Set up by an older version (without today's protections), or
+                        // without the second share.
+                        let outdated = current.as_ref().is_some_and(|c| c.samba_version < fileshare::SAMBA_VERSION);
+                        let needs_setup = outdated || current.as_ref().is_some_and(|c| self.everything && !c.can_share_everything());
                         if changed && !needs_setup {
                             if let Some(mut c) = current.clone() {
                                 c.drive = self.drive.clone();
@@ -414,7 +418,12 @@ impl ShareWindow {
                                 None => format!("On: your home folder is drive {}.", c.drive),
                             };
                             ui.label(RichText::new(status).strong());
-                            if needs_setup {
+                            if outdated {
+                                ui.colored_label(
+                                    ui.visuals().warn_fg_color,
+                                    "Sharing was set up by an older Guestwright: Update Sharing keeps your SSH keys, passwords, browser profiles, and app settings out of Windows.",
+                                );
+                            } else if needs_setup {
                                 ui.colored_label(
                                     ui.visuals().warn_fg_color,
                                     format!("Sharing everything else needs Samba's settings changed once: Share Other Drives Too (drive {}).", self.files_drive),
@@ -428,6 +437,7 @@ impl ShareWindow {
                         ui.horizontal(|ui| {
                             let label = match &current {
                                 None => "Set Up File Sharing".to_string(),
+                                Some(_) if outdated => "Update Sharing".to_string(),
                                 Some(_) if needs_setup => format!("Share Other Drives Too ({})", self.files_drive),
                                 Some(_) => "Set Up Again".to_string(),
                             };
