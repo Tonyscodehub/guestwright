@@ -114,3 +114,7 @@ A VM is treated as untrusted: if Windows were compromised, it should get no furt
 - **What a VM sends.** Window pictures, pointers, titles, app names and icons, and log lines from the Guest Tools are checked and bounded before use; launchers are written by Guestwright, never from text the VM chose.
 - **On this computer.** VM disks, TPM state, logs, and the screen are readable only by you.
 - **Samba.** Installing Samba starts its server on your network too. Guestwright's shares refuse anything but this computer, but if you don't use Samba for anything else, you can keep the server off your network altogether by adding `interfaces = lo` and `bind interfaces only = yes` under `[global]` in `/etc/samba/smb.conf`.
+
+## Licence
+
+MIT or Apache 2.0, at your option. See `LICENSE-MIT` and `LICENSE-APACHE`.
