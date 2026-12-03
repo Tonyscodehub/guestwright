@@ -80,7 +80,51 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn load() -> Option<FileShare> {
-    toml::from_str(&std::fs::read_to_string(config_path()).ok()?).ok()
+    let mut fs: FileShare = toml::from_str(&std::fs::read_to_string(config_path()).ok()?).ok()?;
+    // Set up by an older version, but Samba has since been brought up to
+    // date (the package does that when it's upgraded): say so.
+    if fs.samba_version < SAMBA_VERSION && samba_is_current(&fs.user, &fs.home) == Some(true) {
+        fs.samba_version = SAMBA_VERSION;
+        fs.files_ready = true;
+    }
+    Some(fs)
+}
+
+/// Does Samba have `user`'s shares exactly as this version writes them?
+/// None if its configuration can't be read.
+pub fn samba_is_current(user: &str, home: &Path) -> Option<bool> {
+    let conf = std::fs::read_to_string(SAMBA_CONF).ok()?;
+    Some(conf.contains(&samba_section(user, home)))
+}
+
+/// The users with a home-folder share in `conf` (guestwright.conf), and the
+/// folder each shares.
+pub fn shared_homes(conf: &str) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let mut header: Option<String> = None;
+    let (mut user, mut path): (Option<String>, Option<String>) = (None, None);
+    let mut finish = |header: &Option<String>, user: &mut Option<String>, path: &mut Option<String>, out: &mut Vec<(String, PathBuf)>| {
+        if let (Some(h), Some(u), Some(p)) = (header, user.take(), path.take()) {
+            if *h == share_name(&u) && p != "/" && Path::new(&p).is_absolute() {
+                out.push((u, PathBuf::from(p)));
+            }
+        }
+    };
+    for line in conf.lines() {
+        let t = line.trim();
+        if let Some(name) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            finish(&header, &mut user, &mut path, &mut out);
+            header = Some(name.to_string());
+        } else if let Some((k, v)) = t.split_once('=') {
+            match k.trim() {
+                "valid users" => user = Some(v.trim().to_string()),
+                "path" => path = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    finish(&header, &mut user, &mut path, &mut out);
+    out
 }
 
 /// Save, readable and writable only by you (it holds a password).
@@ -261,6 +305,17 @@ mod tests {
         assert!(with.ends_with("include = /etc/samba/guestwright.conf\n"));
         assert!(with_include(&with).is_none());
         assert!(with_include("# include = /etc/samba/guestwright.conf\n").is_some());
+    }
+
+    #[test]
+    fn shared_homes_are_found_and_brought_up_to_date() {
+        let old = "# Written by Guestwright\n[guestwright-tony]\n   path = /home/tony\n   valid users = tony\n\n[guestwright-tony-files]\n   path = /\n   valid users = tony\n\n[other]\n   path = /srv\n   valid users = sam\n";
+        let homes = shared_homes(old);
+        assert_eq!(homes, vec![("tony".to_string(), PathBuf::from("/home/tony"))]);
+        let new = merge_sections(old, "tony", Some(&samba_section("tony", Path::new("/home/tony"))));
+        assert!(new.contains(&samba_section("tony", Path::new("/home/tony"))));
+        assert!(new.contains("[other]"));
+        assert_eq!(shared_homes(&new), homes);
     }
 
     #[test]

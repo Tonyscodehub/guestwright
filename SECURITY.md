@@ -8,6 +8,7 @@ Please don't open a public issue for a security problem. Use **Report a vulnerab
 
 | Version | Supported |
 |---|---|
+| 1.0.2 | Yes |
 | 1.0.1 | Yes |
 | 1.0 | No – please update; 1.0.1 fixes the findings below |
 
@@ -40,7 +41,7 @@ No path from a VM to running code on the host was found. The two serious gaps we
 ### What changed in 1.0.1
 
 1. **Host guard.** Traffic from a VM to the host's own addresses is dropped unless it's file sharing (TCP 445), DNS (53), ICMP, or the Guest Tools link. Gateways are learned from the routing tables, DHCP, and router advertisements, so it follows network changes. The internet and LAN are unaffected. *Reach services on this computer* in a VM's security settings turns it off.
-2. **Vetoed names.** Both shares hide `.ssh`, `.gnupg`, `.pki`, `.password-store`, keyrings, browser profiles, `.aws`, `.azure`, `.kube`, `.docker`, `.netrc`, and the Guestwright library. The Manager shows **Update Sharing** until the new rules are applied.
+2. **Vetoed names.** Both shares hide `.ssh`, `.gnupg`, `.pki`, `.password-store`, keyrings, browser profiles, `.aws`, `.azure`, `.kube`, `.docker`, `.netrc`, and the Guestwright library. Installing 1.0.2 or later applies the new rules to existing shares automatically; with 1.0.1, the Manager shows **Update Sharing** until they're applied.
 3. **Picture limits.** Sides over 8,192 pixels and more than 256 pictures per update are refused, and the claimed decompressed size is checked before any memory is reserved.
 4. **Private runtime folder.** Without `XDG_RUNTIME_DIR`, runtime files go to `/tmp/guestwright-<uid>` (0700, refused if someone else owns it), then `~/.cache/guestwright/run`. Console, log, display, and shared-memory files are 0600.
 5. **Private library.** The library is 0700, disks 0600, and TPM state 0700.

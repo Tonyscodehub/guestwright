@@ -134,6 +134,9 @@ fn helper(mode: &str) -> Result<i32, String> {
     if unsafe { libc::geteuid() } != 0 {
         return Err("the file sharing helper must be run through pkexec".into());
     }
+    if mode == "refresh" {
+        return refresh_all();
+    }
     let (user, home) = invoking_user().ok_or("couldn't tell which user asked for this")?;
     let (Some(_), Some(smbpasswd), Some(pdbedit)) = (find_tool("smbd"), find_tool("smbpasswd"), find_tool("pdbedit")) else {
         eprintln!("Samba isn't installed");
@@ -172,6 +175,39 @@ fn helper(mode: &str) -> Result<i32, String> {
         }
         _ => Err(format!("unknown mode '{mode}'")),
     }
+}
+
+/// `--share-helper refresh`, as root when the package is installed or
+/// upgraded: bring every user's shares up to this version's settings
+/// (keeping what each shares), so nobody has to set up sharing again.
+fn refresh_all() -> Result<i32, String> {
+    let Ok(old) = std::fs::read_to_string(SAMBA_CONF) else { return Ok(0) };
+    let homes = fileshare::shared_homes(&old);
+    let mut new = old.clone();
+    for (user, home) in &homes {
+        new = fileshare::merge_sections(&new, user, Some(&fileshare::samba_section(user, home)));
+    }
+    if new == old {
+        return Ok(0);
+    }
+    if find_tool("smbd").is_none() {
+        return Ok(EXIT_NO_SAMBA);
+    }
+    // One write, checked by testparm (and put back if it fails), for all.
+    let mut it = homes.iter();
+    let Some((first, home)) = it.next() else { return Ok(0) };
+    std::fs::write(SAMBA_CONF, &new).map_err(|e| format!("couldn't write {SAMBA_CONF}: {e}"))?;
+    if let Err(e) = write_samba_config(first, Some(&fileshare::samba_section(first, home))) {
+        let _ = std::fs::write(SAMBA_CONF, &old);
+        return Err(e);
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(SAMBA_CONF, std::fs::Permissions::from_mode(0o644));
+    reload_samba()?;
+    for (user, _) in &homes {
+        println!("Guestwright: brought {user}'s file sharing up to date");
+    }
+    Ok(0)
 }
 
 // ---- running it from the Manager -----------------------------------------

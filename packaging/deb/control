@@ -6,7 +6,7 @@ Architecture: amd64
 Maintainer: Tony Johncock <Tonyscodehub@users.noreply.github.com>
 Homepage: https://github.com/Tonyscodehub/guestwright
 Installed-Size: @SIZE@
-Depends: libc6 (>= 2.31), ovmf, passt, swtpm, samba, pkexec | policykit-1, libglib2.0-bin, libnotify-bin, xdg-utils, desktop-file-utils, shared-mime-info, libegl1, libgl1, libwayland-client0, libwayland-egl1, libxkbcommon0
+Depends: libc6 (>= 2.31), ovmf, passt, swtpm, samba, pkexec | policykit-1, libglib2.0-bin, libnotify-bin, xdg-utils, desktop-file-utils, acl, shared-mime-info, libegl1, libgl1, libwayland-client0, libwayland-egl1, libxkbcommon0
 Recommends: swtpm-tools
 Description: Windows and Linux VMs on KVM, with Windows apps as Linux windows
  Guestwright is a KVM hypervisor for Linux with its own VM manager. It runs

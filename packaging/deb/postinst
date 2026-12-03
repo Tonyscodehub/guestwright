@@ -6,16 +6,32 @@ if [ "$1" = "configure" ]; then
     command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -f /usr/share/icons/hicolor || true
     command -v update-mime-database >/dev/null && update-mime-database /usr/share/mime || true
 
-    # Whoever ran the install (sudo or pkexec): they'll be the one using it.
-    who="${SUDO_USER:-}"
-    if [ -z "$who" ] && [ -n "${PKEXEC_UID:-}" ]; then
-        who="$(getent passwd "$PKEXEC_UID" | cut -d: -f1)"
+    # Who'll use it: whoever ran the install (sudo or pkexec), or, from a
+    # graphical installer that doesn't say, whoever is logged in.
+    users="${SUDO_USER:-}"
+    if [ -z "$users" ] && [ -n "${PKEXEC_UID:-}" ]; then
+        users="$(getent passwd "$PKEXEC_UID" | cut -d: -f1)"
     fi
-    if [ -n "$who" ] && [ "$who" != root ]; then
-        # VMs need /dev/kvm.
+    if [ -z "$users" ] && command -v loginctl >/dev/null; then
+        users="$(loginctl list-sessions --no-legend 2>/dev/null | awk '$2 >= 1000 { print $3 }' | sort -u)"
+    fi
+    for who in $users; do
+        [ "$who" != root ] || continue
+        id "$who" >/dev/null 2>&1 || continue
+        # VMs need /dev/kvm: the kvm group from the next login, and until
+        # then (so there's no need to log out now) access of their own.
         if getent group kvm >/dev/null && ! id -nG "$who" | tr ' ' '\n' | grep -qx kvm; then
-            usermod -aG kvm "$who" && echo "Guestwright: added $who to the kvm group (log out and back in for it to take effect)."
+            usermod -aG kvm "$who" && echo "Guestwright: added $who to the kvm group."
         fi
+        if [ -e /dev/kvm ] && command -v setfacl >/dev/null; then
+            setfacl -m "u:$who:rw" /dev/kvm 2>/dev/null || true
+        fi
+    done
+
+    # File sharing set up by an older version: bring it up to date (what
+    # Windows may never see), keeping what's shared.
+    if [ -f /etc/samba/guestwright.conf ]; then
+        /usr/bin/guestwright-manager --share-helper refresh || echo "Guestwright: file sharing couldn't be fully updated (see above); restarting Samba, or Update Sharing in the Manager, finishes it."
     fi
 
     # A copy installed by install.sh in someone's home would shadow this one

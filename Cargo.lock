@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "guestwright"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "guestwright-manager"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "eframe",
  "egui_extras",
@@ -1643,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "gw-agent"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "embed-resource",
  "gw-seamless",
@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "gw-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "kvm-ioctls",
  "libc",
@@ -1666,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "gw-seamless"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "lz4_flex",
  "postcard",
@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "gw-vmm"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "gw-core",
  "kvm-bindings",
