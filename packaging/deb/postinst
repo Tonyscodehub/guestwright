@@ -1,0 +1,38 @@
+#!/bin/sh
+# Guestwright: after installing.
+set -e
+if [ "$1" = "configure" ]; then
+    command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications || true
+    command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -f /usr/share/icons/hicolor || true
+    command -v update-mime-database >/dev/null && update-mime-database /usr/share/mime || true
+
+    # Whoever ran the install (sudo or pkexec): they'll be the one using it.
+    who="${SUDO_USER:-}"
+    if [ -z "$who" ] && [ -n "${PKEXEC_UID:-}" ]; then
+        who="$(getent passwd "$PKEXEC_UID" | cut -d: -f1)"
+    fi
+    if [ -n "$who" ] && [ "$who" != root ]; then
+        # VMs need /dev/kvm.
+        if getent group kvm >/dev/null && ! id -nG "$who" | tr ' ' '\n' | grep -qx kvm; then
+            usermod -aG kvm "$who" && echo "Guestwright: added $who to the kvm group (log out and back in for it to take effect)."
+        fi
+        # A copy installed by install.sh in their home would shadow this one
+        # (~/.local/bin comes first on PATH): the package replaces it.
+        home="$(getent passwd "$who" | cut -d: -f6)"
+        if [ -n "$home" ] && [ -d "$home" ]; then
+            # Its background service steps aside; this one starts with the
+            # Manager, or at the next login.
+            pkill -u "$who" -f "$home/.local/bin/guestwright-manager --session" 2>/dev/null || true
+            for f in .local/bin/guestwright .local/bin/guestwright-manager .local/share/applications/guestwright-manager.desktop \
+                     .config/autostart/guestwright-session.desktop .local/share/guestwright/guest-tools.iso \
+                     .local/share/icons/hicolor/scalable/apps/guestwright.svg; do
+                if [ -e "$home/$f" ]; then
+                    rm -f "$home/$f" && echo "Guestwright: removed the older per-user copy at ~/$f"
+                fi
+            done
+        fi
+    fi
+    echo "Guestwright is installed. Open Guestwright Manager from your app menu; the background"
+    echo "service (tray icon) starts with it, and at every login from now on."
+fi
+exit 0

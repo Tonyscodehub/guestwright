@@ -33,15 +33,25 @@ pub fn default_root() -> PathBuf {
     base.join("guestwright").join("vms")
 }
 
-/// The Guest Tools disc (the guest agent), if it's installed: beside the
-/// VM library, or wherever GUESTWRIGHT_TOOLS points.
+/// The Guest Tools disc (the guest agent), if it's installed: wherever
+/// GUESTWRIGHT_TOOLS points, or else the newest of the package's copy
+/// (/usr/share/guestwright), a per-user install's (beside the VM library),
+/// and one beside this program.
 pub fn guest_tools_iso() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("GUESTWRIGHT_TOOLS").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(p);
+    }
     let candidates = [
-        std::env::var_os("GUESTWRIGHT_TOOLS").map(PathBuf::from),
+        Some(PathBuf::from("/usr/share/guestwright/guest-tools.iso")),
         default_root().parent().map(|p| p.join("guest-tools.iso")),
         std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("guest-tools.iso"))),
     ];
-    candidates.into_iter().flatten().find(|p| p.is_file())
+    candidates
+        .into_iter()
+        .flatten()
+        .filter_map(|p| Some((std::fs::metadata(&p).ok().filter(|m| m.is_file())?.modified().ok()?, p)))
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, p)| p)
 }
 
 /// Folder-safe version of a VM name.

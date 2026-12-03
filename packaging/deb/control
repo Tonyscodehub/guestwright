@@ -1,0 +1,21 @@
+Package: guestwright
+Version: @VERSION@
+Section: admin
+Priority: optional
+Architecture: amd64
+Maintainer: Tony Johncock <Tonyscodehub@users.noreply.github.com>
+Homepage: https://github.com/Tonyscodehub/guestwright
+Installed-Size: @SIZE@
+Depends: libc6 (>= 2.31), ovmf, passt, swtpm, samba, pkexec | policykit-1, libglib2.0-bin, libnotify-bin, xdg-utils, desktop-file-utils, shared-mime-info, libegl1, libgl1, libwayland-client0, libwayland-egl1, libxkbcommon0
+Recommends: swtpm-tools
+Description: Windows and Linux VMs on KVM, with Windows apps as Linux windows
+ Guestwright is a KVM hypervisor for Linux with its own VM manager. It runs
+ Windows 11 (UEFI, Secure Boot firmware, TPM 2.0) and Linux guests without
+ VirtIO drivers, and shows Windows apps as windows of their own on the Linux
+ desktop: opened from the app menu, or by double-clicking files. Your home
+ folder (and optionally every drive) is shared with Windows through Samba,
+ reachable only by this computer's VMs.
+ .
+ A background service with a tray icon starts VMs at login, carries out
+ launches, and keeps app launchers up to date. The Guest Tools disc for
+ Windows is included.
