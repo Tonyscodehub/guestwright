@@ -106,7 +106,7 @@ crates/guestwright   the host binary
 
 ## Security
 
-A VM is treated as untrusted: if Windows were compromised, it should get no further than it was let.
+A VM is treated as untrusted: if Windows were compromised, it should get no further than it was let. [SECURITY.md](SECURITY.md) has the full review of 1.0, what 1.0.1 fixed, the remaining risks, and how to report a vulnerability.
 
 - **Network.** A VM reaches the internet and your network through passt, as any program here would. On this computer itself it reaches only what Guestwright needs – the file shares (Samba), name lookups (DNS), and the Guest Tools' link – and not other services that listen only to this computer (databases, dev servers, admin pages), which usually trust their visitors to be your own programs. *Reach services on this computer* in a VM's security settings lifts that.
 - **Files.** Shared only to this computer and its VMs, with a random password, and never your keys, passwords, profiles, or app data (above).
