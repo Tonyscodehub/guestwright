@@ -16,22 +16,27 @@ if [ "$1" = "configure" ]; then
         if getent group kvm >/dev/null && ! id -nG "$who" | tr ' ' '\n' | grep -qx kvm; then
             usermod -aG kvm "$who" && echo "Guestwright: added $who to the kvm group (log out and back in for it to take effect)."
         fi
-        # A copy installed by install.sh in their home would shadow this one
-        # (~/.local/bin comes first on PATH): the package replaces it.
-        home="$(getent passwd "$who" | cut -d: -f6)"
-        if [ -n "$home" ] && [ -d "$home" ]; then
-            # Its background service steps aside; this one starts with the
-            # Manager, or at the next login.
-            pkill -u "$who" -f "$home/.local/bin/guestwright-manager --session" 2>/dev/null || true
-            for f in .local/bin/guestwright .local/bin/guestwright-manager .local/share/applications/guestwright-manager.desktop \
-                     .config/autostart/guestwright-session.desktop .local/share/guestwright/guest-tools.iso \
-                     .local/share/icons/hicolor/scalable/apps/guestwright.svg; do
-                if [ -e "$home/$f" ]; then
-                    rm -f "$home/$f" && echo "Guestwright: removed the older per-user copy at ~/$f"
-                fi
-            done
-        fi
     fi
+
+    # A copy installed by install.sh in someone's home would shadow this one
+    # (~/.local/bin comes first on PATH), so the package replaces it. Look in
+    # every home, not just the installer's: a graphical installer doesn't say
+    # who ran it.
+    getent passwd | while IFS=: read -r user _ uid _ _ home _; do
+        [ "$uid" -ge 1000 ] 2>/dev/null || continue
+        [ -n "$home" ] && [ -d "$home" ] || continue
+        [ -e "$home/.local/bin/guestwright-manager" ] || [ -e "$home/.local/bin/guestwright" ] || continue
+        # Its Manager and background service step aside; this one starts
+        # with the Manager, or at the next login.
+        pkill -u "$user" -f "$home/.local/bin/guestwright-manager" 2>/dev/null || true
+        for f in .local/bin/guestwright .local/bin/guestwright-manager .local/share/applications/guestwright-manager.desktop \
+                 .config/autostart/guestwright-session.desktop .local/share/guestwright/guest-tools.iso \
+                 .local/share/icons/hicolor/scalable/apps/guestwright.svg; do
+            if [ -e "$home/$f" ]; then
+                rm -f "$home/$f" && echo "Guestwright: removed the older copy at $home/$f"
+            fi
+        done
+    done
     echo "Guestwright is installed. Open Guestwright Manager from your app menu; the background"
     echo "service (tray icon) starts with it, and at every login from now on."
 fi
